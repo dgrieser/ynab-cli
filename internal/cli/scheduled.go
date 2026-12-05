@@ -180,14 +180,11 @@ func (f *scheduledFlags) apply(cmd *cobra.Command, a *app, s *ynab.SaveScheduled
 		}
 	}
 	if flags.Changed("transfer-to") {
-		acc, err := a.findAccount(f.transferTo)
+		payee, err := a.transferPayee(f.transferTo)
 		if err != nil {
 			return err
 		}
-		if acc.TransferPayeeID == nil {
-			return fmt.Errorf("account %q takes no transfers", acc.Name)
-		}
-		s.PayeeID, s.PayeeName = ynab.Value(*acc.TransferPayeeID), ynab.Nullable[string]{}
+		s.PayeeID, s.PayeeName = ynab.Value(payee), ynab.Nullable[string]{}
 	}
 	if flags.Changed("category") {
 		id, err := a.findCategory(f.category)

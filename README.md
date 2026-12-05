@@ -75,7 +75,12 @@ ynab scheduled create --account Checking --payee Landlord --category Rent \
 
 A split transaction takes one `--split AMOUNT:CATEGORY[:PAYEE[:MEMO]]` per
 part. The amounts are signed like `--amount`, and they add up to the amount of
-the transaction, which may then be left out.
+the transaction, which may then be left out. A payee of `>ACCOUNT` makes the
+part a transfer to or from that account, such as the repayment of a loan:
+
+```shell
+ynab tx update 0a1b2c3d-... --split -62.12:Interest --split "-171.08::>Car Loan"
+```
 
 Commands that create or change something also take `--json FILE` (or `-` for
 stdin) with the body as the API defines it, for fields the flags do not

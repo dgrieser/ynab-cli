@@ -322,8 +322,7 @@ func (f *transactionFlags) add(cmd *cobra.Command, a *app, create bool) {
 	if create {
 		flags.StringVar(&f.importID, "import-id", "", "import id, such as YNAB:-12500:2026-12-05:1, which keeps a transaction from being imported twice")
 	}
-	flags.StringArrayVar(&f.splits, "split", nil,
-		`a part of a split transaction as "AMOUNT:CATEGORY[:PAYEE[:MEMO]]", given once per part; the parts add up to the amount`)
+	flags.StringArrayVar(&f.splits, "split", nil, splitUsage)
 	cmd.MarkFlagsMutuallyExclusive("payee", "transfer-to")
 	cmd.MarkFlagsMutuallyExclusive("category", "split")
 	jsonFlag(cmd, &f.body, "transaction")
@@ -368,14 +367,11 @@ func (f *transactionFlags) transaction(cmd *cobra.Command, a *app, create bool) 
 		}
 	}
 	if flags.Changed("transfer-to") {
-		acc, err := a.findAccount(f.transferTo)
+		payee, err := a.transferPayee(f.transferTo)
 		if err != nil {
 			return tx, err
 		}
-		if acc.TransferPayeeID == nil {
-			return tx, fmt.Errorf("account %q takes no transfers", acc.Name)
-		}
-		tx.PayeeID = ynab.Value(*acc.TransferPayeeID)
+		tx.PayeeID = ynab.Value(payee)
 	}
 	if flags.Changed("category") {
 		id, err := a.findCategory(f.category)
@@ -423,6 +419,18 @@ func (f *transactionFlags) transaction(cmd *cobra.Command, a *app, create bool) 
 	return tx, nil
 }
 
+// transferPayee returns the payee that transfers to or from an account.
+func (a *app) transferPayee(account string) (string, error) {
+	acc, err := a.findAccount(account)
+	if err != nil {
+		return "", err
+	}
+	if acc.TransferPayeeID == nil {
+		return "", fmt.Errorf("account %q takes no transfers", acc.Name)
+	}
+	return *acc.TransferPayeeID, nil
+}
+
 // setPayee sets the payee of a transaction: the id of the payee the query
 // names exactly, ignoring case, or else the name, which makes a new payee. A
 // name goes with a null id, so a change replaces the payee a transaction had.
@@ -449,8 +457,14 @@ func (a *app) setPayee(query string, id, name *ynab.Nullable[string]) error {
 	return nil
 }
 
+// splitUsage describes the value of --split.
+const splitUsage = `a part of a split transaction as "AMOUNT:CATEGORY[:PAYEE[:MEMO]]", given once per part; ` +
+	`the parts add up to the amount. PAYEE ">ACCOUNT" transfers that part to or from ACCOUNT`
+
 // parseSplit reads one part of a split transaction:
-// AMOUNT:CATEGORY[:PAYEE[:MEMO]]. The memo may hold colons.
+// AMOUNT:CATEGORY[:PAYEE[:MEMO]]. The memo may hold colons. A payee of
+// ">ACCOUNT" makes the part a transfer to or from that account, as payee
+// names hold colons, such as "Transfer : Savings", which the spec cannot.
 func (a *app) parseSplit(spec string) (ynab.SaveSubTransaction, error) {
 	var sub ynab.SaveSubTransaction
 	parts := strings.SplitN(spec, ":", 4)
@@ -470,7 +484,13 @@ func (a *app) parseSplit(spec string) (ynab.SaveSubTransaction, error) {
 		sub.CategoryID = ynab.Value(id)
 	}
 	if len(parts) > 2 {
-		if err := a.setPayee(parts[2], &sub.PayeeID, &sub.PayeeName); err != nil {
+		if target, ok := strings.CutPrefix(strings.TrimSpace(parts[2]), ">"); ok {
+			payee, err := a.transferPayee(target)
+			if err != nil {
+				return sub, fmt.Errorf("invalid --split %q: %w", spec, err)
+			}
+			sub.PayeeID = ynab.Value(payee)
+		} else if err := a.setPayee(parts[2], &sub.PayeeID, &sub.PayeeName); err != nil {
 			return sub, err
 		}
 	}
@@ -521,7 +541,8 @@ func (a *app) transactionsCreateCommand() *cobra.Command {
 The date defaults to today, and the transaction is approved unless
 --approved=false. A split transaction takes one --split per part, each as
 "AMOUNT:CATEGORY[:PAYEE[:MEMO]]"; the parts add up to the amount, which
-may then be left out.
+may then be left out. A PAYEE of ">ACCOUNT" transfers that part to or from
+ACCOUNT.
 
 --json takes {"transaction": {...}}, {"transactions": [...]}, one transaction
 or an array of them, with the fields of the API (amounts in milliunits).`,
@@ -529,6 +550,8 @@ or an array of them, with the fields of the API (amounts in milliunits).`,
   ynab transactions create --account Checking --transfer-to Savings --outflow 500
   ynab transactions create --account Visa --payee Amazon \
       --split -25:Household --split -14.99:Books::Paperback
+  ynab transactions create --account Checking --payee "Car Bank" \
+      --split -62.12:Interest --split "-171.08::>Car Loan"
   ynab transactions create --json transactions.json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

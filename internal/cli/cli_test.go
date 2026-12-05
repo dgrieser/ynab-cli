@@ -296,6 +296,19 @@ func TestTransactionsCreateSplitAndTransfer(t *testing.T) {
 		t.Errorf("transfer = %v", tx)
 	}
 
+	_, err = run(t, api, "tx", "create", "--account", "checking", "--payee", "New Shop",
+		"--split", "-10:rent", "--split", "-5::>savings:to: savings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subs = api.bodies[2]["transaction"].(map[string]any)["subtransactions"].([]any)
+	if sub := subs[1].(map[string]any); sub["payee_id"] != transferID || sub["memo"] != "to: savings" || sub["category_id"] != nil {
+		t.Errorf("transfer part = %v", sub)
+	}
+	if _, err := run(t, api, "tx", "create", "--account", "checking", "--split", "-5::>nowhere"); err == nil {
+		t.Error("split transfer to an unknown account succeeded")
+	}
+
 	_, err = run(t, api, "tx", "create", "--account", "checking", "--outflow", "3", "--split", "3:rent")
 	if err == nil || !strings.Contains(err.Error(), "add up to") {
 		t.Errorf("mismatched split err = %v", err)
