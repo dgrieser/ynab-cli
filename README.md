@@ -1,0 +1,124 @@
+# ynab
+
+A command line for the [YNAB API](https://api.ynab.com). Every operation of
+the API (45 in spec 1.95.0) has a command, so you can read and change your
+plans (budgets) from a terminal or a script.
+
+- Name things the way you see them: accounts, categories, category groups,
+  payees and plans by name or id. A name matches exactly, ignoring case, or
+  else by the part of it you type. When several match, you pick one at the
+  terminal; in a script, the error lists them.
+- Type amounts as decimals in your currency, `12.50` or `12,50`. Outflows are
+  negative, or use `--outflow` and `--inflow`.
+- Read tables at the terminal, or get `json`, `yaml`, `csv`, `tsv` or
+  `markdown` with `-o`. JSON and YAML carry the data as the API returns it,
+  with amounts in milliunits.
+- Try a change first: `--dry-run` prints the request instead of sending it.
+
+## Install
+
+```shell
+make install                 # builds ./bin/ynab and installs it to /usr/local/bin
+make install PREFIX=~/.local # or somewhere else
+```
+
+It needs Go 1.27 or newer.
+
+## Set up
+
+Create a personal access token at <https://app.ynab.com/settings/developer>.
+Then either store it in the keyring (a file only you can read where there is
+no keyring):
+
+```shell
+ynab auth login
+```
+
+or set it in the environment:
+
+```shell
+export YNAB_TOKEN=...
+```
+
+`--token-file FILE` reads it from a file, or from stdin with `-`.
+`ynab auth status` checks the token, `ynab auth logout` removes the stored one.
+
+Commands work on the plan you used last. Pick another with `--plan NAME`, or
+set `YNAB_PLAN`.
+
+## Examples
+
+```shell
+ynab plans list
+ynab accounts list
+ynab categories list --month previous
+ynab months get                                 # this month with its categories
+
+ynab transactions list                          # the last 30 days
+ynab tx list --account Checking --since 2026-01-01
+ynab tx list --category Groceries --month current
+ynab tx list --type unapproved --all
+
+ynab tx create --account Checking --payee REWE --category Groceries --outflow 42,17
+ynab tx create --account Checking --transfer-to Savings --outflow 500
+ynab tx create --account Visa --payee Amazon \
+    --split -25:Household --split -14.99:Books::Paperback
+ynab tx update 0a1b2c3d-... --memo "Team lunch" --flag none
+ynab tx approve 0a1b2c3d-... 4e5f6a7b-...
+
+ynab categories assign Groceries 450 --month next
+ynab categories update Vacation --goal-target 1500 --goal-date 2027-07-01
+
+ynab scheduled create --account Checking --payee Landlord --category Rent \
+    --outflow 950 --date 2027-01-01 --frequency monthly
+```
+
+A split transaction takes one `--split AMOUNT:CATEGORY[:PAYEE[:MEMO]]` per
+part. The amounts are signed like `--amount`, and they add up to the amount of
+the transaction, which may then be left out.
+
+Commands that create or change something also take `--json FILE` (or `-` for
+stdin) with the body as the API defines it, for fields the flags do not
+cover:
+
+```shell
+ynab tx create --json transactions.json              # one transaction, or an array of them
+echo '[{"id":"0a1b2c3d-...","cleared":"cleared"}]' | ynab tx update-many --json -
+```
+
+## Commands
+
+| Command | Operations |
+|---|---|
+| `user` | the user of the token |
+| `plans list \| get \| settings` | plans, a whole plan (or what changed since `--last-knowledge`), its formats |
+| `accounts list \| get \| create` | accounts |
+| `categories list \| get \| create \| update \| assign` | categories, also for one month (`--month`), the amount assigned in a month |
+| `category-groups list \| create \| update` | category groups |
+| `months list \| get` | plan months |
+| `money-movements list \| groups` | money moved between categories, also by month |
+| `transactions list \| get \| create \| update \| update-many \| approve \| delete` | transactions, listed for the plan or by account, category, payee or month |
+| `scheduled list \| get \| create \| update \| delete` | scheduled transactions |
+| `payees list \| get \| create \| update \| delete` | payees |
+| `payee-locations list \| get` | payee locations, of all payees or one |
+| `auth login \| status \| logout` | the access token |
+
+`transactions import` calls the import endpoint, which YNAB deprecated: it
+imports nothing.
+
+The listings take `--last-knowledge N` for what changed since the
+`server_knowledge` of an earlier answer (`-o json`). `ynab completion` writes
+shell completion scripts, which complete names of plans, accounts,
+categories and payees.
+
+## Development
+
+```shell
+make test   # also checks that every operation of the spec has a client method
+make lint
+make spec   # fetches the current OpenAPI spec into internal/ynab/testdata
+```
+
+`internal/ynab` is the API client, one method per operation;
+`internal/cli` holds the commands. `YNAB_BASE_URL` points the client at
+another server, such as a test double.

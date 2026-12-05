@@ -1,0 +1,395 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMain(m *testing.M) {
+	now = func() time.Time { return time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC) }
+	os.Exit(m.Run())
+}
+
+func TestParseDate(t *testing.T) {
+	for in, want := range map[string]string{
+		"2026-01-31": "2026-01-31",
+		"today":      "2026-12-05",
+		"Yesterday":  "2026-12-04",
+		"tomorrow":   "2026-12-06",
+		"30d":        "2026-11-05",
+		"0d":         "2026-12-05",
+	} {
+		if got, err := parseDate(in); err != nil || got != want {
+			t.Errorf("parseDate(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "2026-13-01", "05.12.2026", "-3d", "d", "3x"} {
+		if got, err := parseDate(in); err == nil {
+			t.Errorf("parseDate(%q) = %q; want an error", in, got)
+		}
+	}
+}
+
+func TestParseMonth(t *testing.T) {
+	for in, want := range map[string]string{
+		"":           "current",
+		"current":    "current",
+		"previous":   "2026-11-01",
+		"next":       "2027-01-01",
+		"2026-02":    "2026-02-01",
+		"2026-02-17": "2026-02-01",
+	} {
+		if got, err := parseMonth(in); err != nil || got != want {
+			t.Errorf("parseMonth(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	// late on the last day of a month west of Greenwich, UTC is in the next one
+	saved := now
+	now = func() time.Time { return time.Date(2026, 11, 30, 22, 0, 0, 0, time.FixedZone("UTC-5", -5*3600)) }
+	if first, last, err := monthRange("current"); err != nil || first != "2026-12-01" || last != "2026-12-31" {
+		t.Errorf("monthRange(current) = %s, %s, %v", first, last, err)
+	}
+	if got, _ := parseMonth("previous"); got != "2026-11-01" {
+		t.Errorf("parseMonth(previous) = %s", got)
+	}
+	now = saved
+	if _, err := parseMonth("feb"); err == nil {
+		t.Error("parseMonth(feb) succeeded")
+	}
+}
+
+func TestChoose(t *testing.T) {
+	cands := []candidate{
+		{id: "11111111-1111-1111-1111-111111111111", names: []string{"Checking"}},
+		{id: "22222222-2222-2222-2222-222222222222", names: []string{"Savings"}},
+		{id: "33333333-3333-3333-3333-333333333333", names: []string{"Savings goal"}},
+	}
+	for in, want := range map[string]string{
+		"checking":                             cands[0].id,
+		"CHECK":                                cands[0].id,
+		"savings":                              cands[1].id, // the exact name wins over the longer one
+		"goal":                                 cands[2].id,
+		"22222222-2222-2222-2222-222222222222": cands[1].id,
+	} {
+		if got, err := choose("account", in, cands); err != nil || got != want {
+			t.Errorf("choose(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := choose("account", "nothing", cands); err == nil || !strings.Contains(err.Error(), "no account matches") {
+		t.Errorf("choose(nothing) err = %v", err)
+	}
+	// stdin of a test is no terminal, so several matches are an error
+	if _, err := choose("account", "s", cands); err == nil || !strings.Contains(err.Error(), "matches several accounts") {
+		t.Errorf("choose(s) err = %v", err)
+	}
+}
+
+func TestReadTransactions(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) string {
+		p := filepath.Join(dir, "tx.json")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	one, err := readTransactions(write(`{"account_id":"a","amount":-1000}`))
+	if err != nil || one.Transaction == nil || *one.Transaction.Amount != -1000 {
+		t.Errorf("bare transaction = %+v, %v", one, err)
+	}
+	wrapped, err := readTransactions(write(`{"transaction":{"account_id":"a","amount":5}}`))
+	if err != nil || wrapped.Transaction == nil || *wrapped.Transaction.Amount != 5 {
+		t.Errorf("wrapped transaction = %+v, %v", wrapped, err)
+	}
+	many, err := readTransactions(write(`[{"account_id":"a","amount":1},{"account_id":"a","amount":2}]`))
+	if err != nil || len(many.Transactions) != 2 {
+		t.Errorf("array = %+v, %v", many, err)
+	}
+	if _, err := readTransactions(write(`{"account_id":"a","amout":1}`)); err == nil {
+		t.Error("unknown field accepted")
+	}
+	for _, bad := range []string{`{"account_id":"a","amount":1}]`, `{"account_id":"a"} {}`, `[{"account_id":"a"}] x`} {
+		if _, err := readTransactions(write(bad)); err == nil {
+			t.Errorf("trailing content accepted: %s", bad)
+		}
+	}
+	if _, err := readTransactions(write(`{"transactions":[]}`)); err == nil {
+		t.Error("empty list accepted")
+	}
+}
+
+// fakeAPI serves a small plan and records the requests that change data.
+type fakeAPI struct {
+	t        *testing.T
+	requests []string
+	bodies   []map[string]any
+	queries  []string
+}
+
+const (
+	checkingID  = "aaaaaaaa-0000-0000-0000-000000000001"
+	savingsID   = "aaaaaaaa-0000-0000-0000-000000000002"
+	transferID  = "bbbbbbbb-0000-0000-0000-000000000002"
+	groceriesID = "cccccccc-0000-0000-0000-000000000001"
+	rentID      = "cccccccc-0000-0000-0000-000000000002"
+	reweID      = "dddddddd-0000-0000-0000-000000000001"
+)
+
+func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test-token" {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"id":"401","name":"unauthorized","detail":"Unauthorized"}}`)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/v1")
+	f.queries = append(f.queries, path+"?"+r.URL.RawQuery)
+	if r.Method != http.MethodGet {
+		f.requests = append(f.requests, r.Method+" "+path)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.bodies = append(f.bodies, body)
+	}
+	data := ""
+	switch {
+	case r.Method == http.MethodGet && path == "/plans":
+		data = `{"plans":[{"id":"eeeeeeee-0000-0000-0000-000000000001","name":"Household"}]}`
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/accounts"):
+		data = `{"accounts":[
+			{"id":"` + checkingID + `","name":"Checking","type":"checking","on_budget":true,"balance":100000,"balance_formatted":"100,00 €","transfer_payee_id":"bbbbbbbb-0000-0000-0000-000000000001","deleted":false},
+			{"id":"` + savingsID + `","name":"Savings","type":"savings","on_budget":true,"balance":-5000,"transfer_payee_id":"` + transferID + `","deleted":false},
+			{"id":"aaaaaaaa-0000-0000-0000-000000000003","name":"Old","type":"cash","closed":true,"deleted":false}],
+			"server_knowledge":1}`
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/categories"):
+		data = `{"category_groups":[{"id":"ffffffff-0000-0000-0000-000000000001","name":"Everyday","categories":[
+			{"id":"` + groceriesID + `","category_group_id":"ffffffff-0000-0000-0000-000000000001","name":"Groceries","budgeted":0,"activity":0,"balance":0},
+			{"id":"` + rentID + `","category_group_id":"ffffffff-0000-0000-0000-000000000001","name":"Rent","budgeted":0,"activity":0,"balance":0}]}],
+			"server_knowledge":1}`
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/payees"):
+		data = `{"payees":[{"id":"` + reweID + `","name":"REWE","categorization":"history"}],"server_knowledge":1}`
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/transactions"):
+		data = `{"transactions":[{"id":"t1","date":"2026-12-01","amount":-12500,"amount_formatted":"-12,50 €",
+			"cleared":"cleared","approved":false,"account_id":"` + checkingID + `","account_name":"Checking",
+			"payee_name":"REWE","category_name":"Split","subtransactions":[
+			{"id":"s1","transaction_id":"t1","amount":-10000,"category_name":"Groceries"},
+			{"id":"s2","transaction_id":"t1","amount":-2500,"category_name":"Rent"}]}],"server_knowledge":3}`
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/transactions"):
+		data = `{"transaction_ids":["t9"],"transaction":{"id":"t9","date":"2026-12-05","amount":-4217,
+			"account_name":"Checking","cleared":"uncleared","approved":true,"subtransactions":[]},"server_knowledge":4}`
+	case r.Method == http.MethodPatch && strings.Contains(path, "/months/"):
+		data = `{"category":{"id":"` + groceriesID + `","name":"Groceries","budgeted":450000},"server_knowledge":5}`
+	default:
+		f.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	_, _ = io.WriteString(w, `{"data":`+data+`}`)
+}
+
+// run runs the command line against the fake API and returns its output.
+func run(t *testing.T, api *fakeAPI, args ...string) (string, error) {
+	t.Helper()
+	srv := httptest.NewServer(api)
+	t.Cleanup(srv.Close)
+	t.Setenv(envBaseURL, srv.URL+"/v1")
+	t.Setenv(envToken, "test-token")
+	t.Setenv(envPlan, "")
+	root := Root()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(io.Discard)
+	root.SetArgs(args)
+	err := root.Execute()
+	return out.String(), err
+}
+
+func TestAccountsList(t *testing.T) {
+	api := &fakeAPI{t: t}
+	out, err := run(t, api, "accounts", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "100,00 €") || !strings.Contains(out, "-5.00") || strings.Contains(out, "Old") {
+		t.Errorf("output:\n%s", out)
+	}
+	out, err = run(t, api, "accounts", "list", "--all", "-o", "csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Old (closed)") || !strings.HasPrefix(out, "name,type,") {
+		t.Errorf("csv output:\n%s", out)
+	}
+}
+
+func TestTransactionsListShowsSplits(t *testing.T) {
+	api := &fakeAPI{t: t}
+	out, err := run(t, api, "tx", "list", "--account", "check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"-12,50 €", "cleared, unapproved", "↳ Groceries", "-10.00", "↳ Rent"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	out, err = run(t, api, "tx", "list", "-o", "json", "--all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		Transactions    []map[string]any `json:"transactions"`
+		ServerKnowledge int              `json:"server_knowledge"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.ServerKnowledge != 3 || len(res.Transactions) != 1 {
+		t.Errorf("json output %q: %v", out, err)
+	}
+}
+
+func TestTransactionsCreateResolvesNames(t *testing.T) {
+	api := &fakeAPI{t: t}
+	_, err := run(t, api, "--plan", "house", "tx", "create", "--account", "checking", "--payee", "rewe",
+		"--category", "everyday: groceries", "--outflow", "4,217", "--memo", "weekly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(api.requests) != 1 || api.requests[0] != "POST /plans/eeeeeeee-0000-0000-0000-000000000001/transactions" {
+		t.Fatalf("requests = %v", api.requests)
+	}
+	tx := api.bodies[0]["transaction"].(map[string]any)
+	want := map[string]any{"account_id": checkingID, "payee_id": reweID, "category_id": groceriesID,
+		"amount": -4217.0, "memo": "weekly", "date": "2026-12-05", "approved": true}
+	for k, v := range want {
+		if tx[k] != v {
+			t.Errorf("%s = %v; want %v", k, tx[k], v)
+		}
+	}
+}
+
+func TestTransactionsCreateSplitAndTransfer(t *testing.T) {
+	api := &fakeAPI{t: t}
+	_, err := run(t, api, "tx", "create", "--account", "checking", "--payee", "New Shop",
+		"--split", "-10:groceries", "--split", "-2.5:rent::a: memo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := api.bodies[0]["transaction"].(map[string]any)
+	if id, ok := tx["payee_id"]; tx["amount"] != -12500.0 || tx["payee_name"] != "New Shop" || !ok || id != nil {
+		t.Errorf("transaction = %v", tx)
+	}
+	subs := tx["subtransactions"].([]any)
+	if len(subs) != 2 || subs[1].(map[string]any)["memo"] != "a: memo" || subs[1].(map[string]any)["category_id"] != rentID {
+		t.Errorf("subtransactions = %v", subs)
+	}
+
+	_, err = run(t, api, "tx", "create", "--account", "checking", "--transfer-to", "savings", "--outflow", "20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx := api.bodies[1]["transaction"].(map[string]any); tx["payee_id"] != transferID {
+		t.Errorf("transfer = %v", tx)
+	}
+
+	_, err = run(t, api, "tx", "create", "--account", "checking", "--outflow", "3", "--split", "3:rent")
+	if err == nil || !strings.Contains(err.Error(), "add up to") {
+		t.Errorf("mismatched split err = %v", err)
+	}
+	if _, err := run(t, api, "tx", "create", "--payee", "x", "--amount", "1"); err == nil {
+		t.Error("create without --account succeeded")
+	}
+}
+
+func TestDryRunSendsNothing(t *testing.T) {
+	api := &fakeAPI{t: t}
+	out, err := run(t, api, "--dry-run", "categories", "assign", "groc", "450", "--month", "2027-01")
+	if err == nil || !strings.Contains(err.Error(), "dry run") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(api.requests) != 0 {
+		t.Errorf("dry run sent %v", api.requests)
+	}
+	if !strings.Contains(out, "PATCH ") || !strings.Contains(out, "/months/2027-01-01/categories/"+groceriesID) ||
+		!strings.Contains(out, `"budgeted": 450000`) {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestCategoriesAssign(t *testing.T) {
+	api := &fakeAPI{t: t}
+	if _, err := run(t, api, "categories", "assign", "groceries", "450"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(api.requests[0], "/months/current/categories/"+groceriesID) {
+		t.Errorf("requests = %v", api.requests)
+	}
+}
+
+func TestJSONRefusesFlags(t *testing.T) {
+	api := &fakeAPI{t: t}
+	p := filepath.Join(t.TempDir(), "tx.json")
+	if err := os.WriteFile(p, []byte(`{"account_id":"a","amount":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := run(t, api, "tx", "create", "--json", p, "--memo", "x")
+	if err == nil || !strings.Contains(err.Error(), "--memo") {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := run(t, api, "tx", "create", "--json", p); err != nil {
+		t.Errorf("--json alone: %v", err)
+	}
+}
+
+func TestUnauthorized(t *testing.T) {
+	api := &fakeAPI{t: t}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	t.Setenv(envBaseURL, srv.URL+"/v1")
+	t.Setenv(envToken, "wrong")
+	root := Root()
+	root.SetOut(io.Discard)
+	root.SetArgs([]string{"user"})
+	err := root.Execute()
+	if err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestTransactionsListMonthOfCategory(t *testing.T) {
+	api := &fakeAPI{t: t}
+	if _, err := run(t, api, "tx", "list", "--category", "groceries", "--month", "2026-02"); err != nil {
+		t.Fatal(err)
+	}
+	want := "/categories/" + groceriesID + "/transactions?since_date=2026-02-01&until_date=2026-02-28"
+	if last := api.queries[len(api.queries)-1]; !strings.HasSuffix(last, want) {
+		t.Errorf("request = %s; want ...%s", last, want)
+	}
+	if _, err := run(t, api, "tx", "list", "--account", "checking", "--month", "current", "--since", "3d"); err == nil {
+		t.Error("--month with --since succeeded")
+	}
+}
+
+func TestJSONKeepsNull(t *testing.T) {
+	api := &fakeAPI{t: t}
+	p := filepath.Join(t.TempDir(), "cat.json")
+	if err := os.WriteFile(p, []byte(`{"category":{"goal_target":null}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, api, "--dry-run", "categories", "update", "groceries", "--json", p)
+	if err == nil || !strings.Contains(out, `"goal_target": null`) {
+		t.Errorf("err = %v, output:\n%s", err, out)
+	}
+	out, err = run(t, api, "--dry-run", "categories", "update", "groceries", "--no-goal")
+	if err == nil || !strings.Contains(out, `"goal_target": null`) {
+		t.Errorf("--no-goal: err = %v, output:\n%s", err, out)
+	}
+	out, err = run(t, api, "--dry-run", "tx", "update", "t1", "--flag", "none")
+	if err == nil || !strings.Contains(out, `"flag_color": null`) {
+		t.Errorf("--flag none: err = %v, output:\n%s", err, out)
+	}
+}

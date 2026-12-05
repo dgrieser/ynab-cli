@@ -1,2 +1,6 @@
+bin/
+dist/
 .env
-node_modules
+.claude
+.codex
+*.swp
