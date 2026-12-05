@@ -183,6 +183,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/transactions"):
 		data = `{"transaction_ids":["t9"],"transaction":{"id":"t9","date":"2026-12-05","amount":-4217,
 			"account_name":"Checking","cleared":"uncleared","approved":true,"subtransactions":[]},"server_knowledge":4}`
+	case strings.Contains(path, "/scheduled_transactions/"):
+		data = `{"scheduled_transaction":{"id":"st1","date_first":"2027-01-01","date_next":"2027-01-01",
+			"frequency":"never","amount":-23320,"account_id":"` + checkingID + `","account_name":"Checking",
+			"payee_name":"Bank","category_name":"Split","deleted":false,"subtransactions":[
+			{"id":"ss1","scheduled_transaction_id":"st1","amount":-6212,"category_id":"` + rentID + `","deleted":false},
+			{"id":"ss2","scheduled_transaction_id":"st1","amount":-17108,"transfer_account_id":"` + savingsID + `","deleted":false}]}}`
 	case r.Method == http.MethodPatch && strings.Contains(path, "/months/"):
 		data = `{"category":{"id":"` + groceriesID + `","name":"Groceries","budgeted":450000},"server_knowledge":5}`
 	default:
@@ -404,5 +410,31 @@ func TestJSONKeepsNull(t *testing.T) {
 	out, err = run(t, api, "--dry-run", "tx", "update", "t1", "--flag", "none")
 	if err == nil || !strings.Contains(out, `"flag_color": null`) {
 		t.Errorf("--flag none: err = %v, output:\n%s", err, out)
+	}
+}
+
+func TestScheduledUpdateSplit(t *testing.T) {
+	api := &fakeAPI{t: t}
+	if _, err := run(t, api, "scheduled", "update", "st1", "--date", "2027-01-15", "--memo", "loan"); err != nil {
+		t.Fatal(err)
+	}
+	got := api.bodies[0]["scheduled_transaction"].(map[string]any)
+	want := map[string]any{"account_id": checkingID, "date": "2027-01-15", "memo": "loan"}
+	if len(got) != len(want) {
+		t.Errorf("body = %v, want only %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %v, want %v", k, got[k], v)
+		}
+	}
+	for _, flag := range []string{"--outflow=5", "--category=rent"} {
+		_, err := run(t, api, "scheduled", "update", "st1", flag)
+		if err == nil || !strings.Contains(err.Error(), "split") {
+			t.Errorf("%s on a split: err = %v", flag, err)
+		}
+	}
+	if len(api.bodies) != 1 {
+		t.Errorf("refused changes were sent: %v", api.requests)
 	}
 }

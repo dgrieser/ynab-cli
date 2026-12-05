@@ -256,8 +256,9 @@ func (a *app) scheduledUpdateCommand() *cobra.Command {
 		Use:   "update ID",
 		Short: "Change a scheduled transaction",
 		Long: `Change the fields of a scheduled transaction the flags give; the others keep
-their values. --json replaces the scheduled transaction as a whole, and needs
-at least account_id and date.`,
+their values. A split scheduled transaction keeps its parts; as the API cannot
+write them, its amount and category are not changed here. --json sends the
+fields it holds, and needs at least account_id and date.`,
 		Example: `  ynab scheduled update 0a1b2c3d-... --outflow 975 --memo "New rent"`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -286,18 +287,28 @@ at least account_id and date.`,
 					return err
 				}
 				if len(cur.Subtransactions) > 0 {
-					return errors.New("this scheduled transaction is split, and the API cannot write splits " +
-						"of scheduled transactions: change it in YNAB, or replace it as a whole with --json")
-				}
-				req.ScheduledTransaction = ynab.SaveScheduledTransaction{
-					AccountID:  cur.AccountID,
-					Date:       cur.DateNext,
-					Amount:     new(cur.Amount),
-					PayeeID:    ynab.FromPtr(cur.PayeeID),
-					CategoryID: ynab.FromPtr(cur.CategoryID),
-					Memo:       ynab.FromPtr(cur.Memo),
-					FlagColor:  ynab.FromPtr(cur.FlagColor),
-					Frequency:  new(cur.Frequency),
+					// The API cannot write the parts of a split, but it keeps
+					// them, and every field a request leaves out. So a change
+					// that leaves the amount and the category alone sends only
+					// the fields it changes.
+					for _, name := range []string{"amount", "outflow", "inflow", "category"} {
+						if cmd.Flags().Changed(name) {
+							return fmt.Errorf("this scheduled transaction is split, and the API cannot write "+
+								"the parts of a split, so --%s would not match them: change it in YNAB", name)
+						}
+					}
+					req.ScheduledTransaction = ynab.SaveScheduledTransaction{AccountID: cur.AccountID, Date: cur.DateNext}
+				} else {
+					req.ScheduledTransaction = ynab.SaveScheduledTransaction{
+						AccountID:  cur.AccountID,
+						Date:       cur.DateNext,
+						Amount:     new(cur.Amount),
+						PayeeID:    ynab.FromPtr(cur.PayeeID),
+						CategoryID: ynab.FromPtr(cur.CategoryID),
+						Memo:       ynab.FromPtr(cur.Memo),
+						FlagColor:  ynab.FromPtr(cur.FlagColor),
+						Frequency:  new(cur.Frequency),
+					}
 				}
 				if err := f.apply(cmd, a, &req.ScheduledTransaction); err != nil {
 					return err
