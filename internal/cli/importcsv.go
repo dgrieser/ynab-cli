@@ -19,6 +19,9 @@ import (
 // maxPayeeName and maxMemo are the longest payee name and memo the API takes.
 const maxPayeeName, maxMemo = 200, 500
 
+// csvPrefix starts the import ids of import-csv, syncPrefix those of sync.
+const csvPrefix, syncPrefix = "CSV", "FTS"
+
 // formatAuto lets the header row of an export tell its format.
 const formatAuto = "auto"
 
@@ -87,7 +90,7 @@ days apart. The bookings are cleared, and left for review unless --approved.`,
 			if err != nil {
 				return err
 			}
-			req := ynab.PostTransactionsWrapper{Transactions: importTransactions(acc.ID, exports, from, approved, payees)}
+			req := ynab.PostTransactionsWrapper{Transactions: importTransactions(csvPrefix, acc.ID, exports, from, approved, payees)}
 			if len(req.Transactions) == 0 {
 				return errors.New("no bookings to import")
 			}
@@ -120,13 +123,13 @@ days apart. The bookings are cleared, and left for review unless --approved.`,
 }
 
 // importTransactions turns the bookings of exports into transactions with
-// import ids of the form CSV:AMOUNT:DATE:HASH:N. HASH is taken from the whole
+// import ids of the form PREFIX:AMOUNT:DATE:HASH:N. HASH is taken from the whole
 // payee and memo, which are shortened only for the API, and N counts the bookings alike in all of them within one
 // export, from 1, so a booking keeps its id in every export that holds it,
 // whatever else the export holds. A booking in several exports is imported
 // once. Bookings before from are left out. A booking whose payee starts with
 // the name of a payee in payees goes to that payee.
-func importTransactions(accountID string, exports [][]bankcsv.Booking, from string, approved bool,
+func importTransactions(prefix, accountID string, exports [][]bankcsv.Booking, from string, approved bool,
 	payees []ynab.Payee) []ynab.SaveTransaction {
 	taken := map[string]bool{}
 	var txs []ynab.SaveTransaction
@@ -136,7 +139,7 @@ func importTransactions(accountID string, exports [][]bankcsv.Booking, from stri
 			sum := sha256.Sum256([]byte(b.Payee + "\x00" + b.Memo))
 			key := fmt.Sprintf("%d:%s:%s", b.Amount, b.Date, hex.EncodeToString(sum[:3]))
 			seen[key]++
-			id := fmt.Sprintf("CSV:%s:%d", key, seen[key])
+			id := fmt.Sprintf("%s:%s:%d", prefix, key, seen[key])
 			if taken[id] || (from != "" && b.Date < from) {
 				continue
 			}

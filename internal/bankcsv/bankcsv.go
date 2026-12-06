@@ -33,13 +33,13 @@ var Formats = []Format{PostbankGiro, PostbankCard}
 // Booking is one booking of an export.
 type Booking struct {
 	// Date is the day of the booking, YYYY-MM-DD.
-	Date string
+	Date string `json:"date"`
 	// Amount is in milliunits, negative for money spent.
-	Amount int64
+	Amount int64 `json:"amount"`
 	// Payee is who was paid or paid, as short as the export allows.
-	Payee string
+	Payee string `json:"payee"`
 	// Memo holds the rest of what the export says about the booking.
-	Memo string
+	Memo string `json:"memo"`
 }
 
 // layout describes the columns of a format.

@@ -113,6 +113,32 @@ days apart. A booking goes to an existing payee whose name its merchant
 starts with ("Lidl sagt Danke" to "Lidl"); others get a new payee. The
 bookings are cleared and left for review in YNAB unless `--approved`.
 
+## Syncing with the bank over FinTS
+
+`transactions sync` fetches the bookings of Postbank current accounts and of
+the Postbank Mastercard over FinTS. It uses the helper `ynab-fints` in
+[`fints/`](fints/README.md), which is based on python-fints. Set it up once:
+
+1. Register a FinTS product id. It is free and the bank requires it.
+2. Install the helper: `uv tool install ./fints`.
+3. Run `ynab-fints init`, then fill in the product id and your Postbank ID.
+4. Run `ynab-fints accounts` and map the accounts to YNAB accounts in its
+   configuration.
+
+Then:
+
+```shell
+ynab tx sync --dry-run
+ynab tx sync
+```
+
+`ynab-fints` asks for the PIN, unless the keyring holds it, and for a
+BestSign approval when the bank wants one. `sync` leaves out bookings YNAB
+already holds: those an earlier sync imported, and those with a transaction
+from the bank link or `import-csv` with the same amount and a date at most
+`--match-days` apart. It imports the rest the way `import-csv`
+does. Do not sync an account that YNAB itself links to the bank.
+
 ## Commands
 
 | Command | Operations |
@@ -126,6 +152,7 @@ bookings are cleared and left for review in YNAB unless `--approved`.
 | `money-movements list \| groups` | money moved between categories, also by month |
 | `transactions list \| get \| create \| update \| update-many \| approve \| delete` | transactions, listed for the plan or by account, category, payee or month |
 | `transactions import-csv` | bookings of a bank or credit card CSV export |
+| `transactions sync` | bookings of bank accounts and cards, fetched over FinTS with `ynab-fints` |
 | `scheduled list \| get \| create \| update \| delete` | scheduled transactions |
 | `payees list \| get \| create \| update \| delete` | payees |
 | `payee-locations list \| get` | payee locations, of all payees or one |

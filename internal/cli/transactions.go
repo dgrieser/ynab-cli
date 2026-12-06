@@ -26,7 +26,7 @@ func (a *app) transactionsCommand() *cobra.Command {
 	}
 	cmd.AddCommand(a.transactionsListCommand(), a.transactionsGetCommand(), a.transactionsCreateCommand(),
 		a.transactionsUpdateCommand(), a.transactionsUpdateManyCommand(), a.transactionsApproveCommand(),
-		a.transactionsDeleteCommand(), a.transactionsImportCSVCommand(), a.transactionsImportCommand())
+		a.transactionsDeleteCommand(), a.transactionsImportCSVCommand(), a.transactionsSyncCommand(), a.transactionsImportCommand())
 	return cmd
 }
 

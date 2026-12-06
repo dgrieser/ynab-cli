@@ -4,3 +4,6 @@ dist/
 .claude
 .codex
 *.swp
+fints/.venv/
+__pycache__/
+.pytest_cache/

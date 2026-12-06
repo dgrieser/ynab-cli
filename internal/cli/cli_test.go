@@ -458,7 +458,7 @@ func TestImportTransactions(t *testing.T) {
 		{ID: "p-picnic", Name: "Picnic"},
 		{ID: "p-transfer", Name: "HOTELWESTFA", TransferAccountID: new("a")},
 	}
-	got := importTransactions("acc", [][]bankcsv.Booking{bookings, bookings[:2]}, "2026-11-17", false, payees)
+	got := importTransactions(csvPrefix, "acc", [][]bankcsv.Booking{bookings, bookings[:2]}, "2026-11-17", false, payees)
 	if len(got) != 3 {
 		t.Fatalf("got %d transactions, want 3 (one before --since, two in both exports)", len(got))
 	}
@@ -480,7 +480,7 @@ func TestImportTransactions(t *testing.T) {
 	}
 	// A booking keeps its id when another export holds other bookings of
 	// the same amount on the same day.
-	other := importTransactions("acc", [][]bankcsv.Booking{{{Date: "2026-11-20", Amount: -4000, Payee: "Other"}, bookings[0]}}, "", false, nil)
+	other := importTransactions(csvPrefix, "acc", [][]bankcsv.Booking{{{Date: "2026-11-20", Amount: -4000, Payee: "Other"}, bookings[0]}}, "", false, nil)
 	if a, b := other[1].ImportID, got[0].ImportID; a != b {
 		t.Errorf("import id depends on other bookings: %v, %v", a, b)
 	}
@@ -490,7 +490,7 @@ func TestImportTransactions(t *testing.T) {
 		}
 	}
 	long := strings.Repeat("x", 600)
-	twins := importTransactions("acc", [][]bankcsv.Booking{
+	twins := importTransactions(csvPrefix, "acc", [][]bankcsv.Booking{
 		{{Date: "2026-11-20", Amount: -1, Payee: "P", Memo: long + "a"}},
 		{{Date: "2026-11-20", Amount: -1, Payee: "P", Memo: long + "b"}}}, "", false, nil)
 	if len(twins) != 2 {
@@ -545,5 +545,119 @@ func TestImportSummary(t *testing.T) {
 	imported, matched, shown := importSummary(sent, got)
 	if imported != 2 || matched != 1 || len(shown) != 2 || shown[0].ID != "user" || shown[1].ID != "imp-b" {
 		t.Errorf("imported %d, matched %d, shown %+v", imported, matched, shown)
+	}
+}
+
+func TestUnimported(t *testing.T) {
+	tx := func(date string, amount int64) ynab.SaveTransaction {
+		return ynab.SaveTransaction{Date: new(date), Amount: new(amount), ImportID: ynab.Value("FTS:" + date)}
+	}
+	existing := func(date string, amount int64, importID *string, deleted bool) ynab.TransactionDetail {
+		return ynab.TransactionDetail{TransactionSummary: ynab.TransactionSummary{
+			Date: date, Amount: amount, ImportID: importID, Deleted: deleted}}
+	}
+	txs := []ynab.SaveTransaction{
+		tx("2026-12-01", -4000), // imported two days later: in YNAB
+		tx("2026-12-01", -4000), // its twin: new
+		tx("2026-12-02", -1000), // only a hand-entered one: new, for YNAB to match
+		tx("2026-12-03", -2000), // only a deleted import: new
+		tx("2026-12-04", -3000), // imported ten days later: too far apart
+		tx("2026-12-05", -5000), // CSV import on the same day
+	}
+	got := unimported(txs, []ynab.TransactionDetail{
+		existing("2026-12-03", -4000, new("YNAB:-4000:2026-12-03:1"), false),
+		existing("2026-12-02", -1000, nil, false),
+		existing("2026-12-03", -2000, new("CSV:x"), true),
+		existing("2026-12-14", -3000, new("CSV:y"), false),
+		existing("2026-12-05", -5000, new("CSV:z"), false),
+	}, 5)
+	var dates []string
+	for _, g := range got {
+		dates = append(dates, *g.Date)
+	}
+	if want := []string{"2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"}; strings.Join(dates, " ") != strings.Join(want, " ") {
+		t.Errorf("unimported = %v, want %v", dates, want)
+	}
+	// A new twin dated before an earlier synced booking must not take its
+	// place: the synced one is known by its id.
+	synced := tx("2026-12-10", -700)
+	synced.ImportID = ynab.Value("FTS:synced")
+	twin := tx("2026-12-09", -700)
+	got = unimported([]ynab.SaveTransaction{twin, synced},
+		[]ynab.TransactionDetail{existing("2026-12-10", -700, new("FTS:synced"), false)}, 5)
+	if len(got) != 1 || *got[0].Date != "2026-12-09" {
+		t.Errorf("unimported = %+v, want the new twin", got)
+	}
+	// An earlier sync of another booking, before the dates fetched, is not
+	// this one.
+	got = unimported([]ynab.SaveTransaction{tx("2026-12-03", -900)},
+		[]ynab.TransactionDetail{existing("2026-12-01", -900, new("FTS:-900:2026-12-01:abc:1"), false)}, 5)
+	if len(got) != 1 {
+		t.Errorf("unimported = %+v, want the new booking", got)
+	}
+	// Overlapping windows: the 4th takes the 1st, so the 9th can take the 5th.
+	got = unimported([]ynab.SaveTransaction{tx("2026-12-09", -800), tx("2026-12-04", -800)},
+		[]ynab.TransactionDetail{existing("2026-12-05", -800, new("CSV:a"), false),
+			existing("2026-12-01", -800, new("CSV:b"), false)}, 5)
+	if len(got) != 0 {
+		t.Errorf("unimported = %+v, want none", got)
+	}
+	if gap := dayGap("2026-03-28", "2026-03-30"); gap != 2 {
+		t.Errorf("dayGap across the change to summer time = %d", gap)
+	}
+	if d := addDays("2026-12-03", -5); d != "2026-11-28" {
+		t.Errorf("addDays = %s", d)
+	}
+}
+
+func TestSyncInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-11-20","until":"2026-12-05","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-02","amount":-12500,"payee":"REWE Markt","memo":"REWE Markt, Berlin","reference":"R1"},
+			{"date":"2026-11-19","amount":-100,"payee":"Old","memo":""}]},
+		{"id":"5415","kind":"card","name":"Card","ynab_account":null,"bookings":[
+			{"date":"2026-12-02","amount":-1,"payee":"X","memo":""}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{t: t}
+	out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, want := range []string{`"import_id": "FTS:-12500:2026-12-02:` + idHash("REWE Markt", "REWE Markt, Berlin") + `:1"`,
+		`"payee_id": "` + reweID + `"`, `"cleared": "cleared"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run lacks %s:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{"2026-11-19", `"amount": -1,`} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("dry run holds %s, before --since or of an unmapped account:\n%s", unwanted, out)
+		}
+	}
+	if !strings.Contains(strings.Join(api.queries, " "), "since_date=2026-11-27") {
+		t.Errorf("existing transactions not read from 5 days before the first booking: %v", api.queries)
+	}
+}
+
+func TestSyncFetcherMissing(t *testing.T) {
+	_, err := run(t, &fakeAPI{t: t}, "tx", "sync", "--fetcher", filepath.Join(t.TempDir(), "none"))
+	if err == nil || !strings.Contains(err.Error(), "uv tool install") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestSyncFetcherFails(t *testing.T) {
+	dir := t.TempDir()
+	fetcher := filepath.Join(dir, "fetcher")
+	script := "#!/bin/sh\necho '{\"since\":\"2026-11-05\",\"accounts\":[]}'\nexit 1\n"
+	if err := os.WriteFile(fetcher, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := run(t, &fakeAPI{t: t}, "tx", "sync", "--fetcher", fetcher)
+	if err == nil || !strings.Contains(err.Error(), "exit status 1") {
+		t.Errorf("err = %v, want the failure of the fetcher", err)
 	}
 }
