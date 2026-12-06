@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dgrieser/ynab-cli/internal/bankcsv"
+	"github.com/dgrieser/ynab-cli/internal/ynab"
 )
 
 func TestMain(m *testing.M) {
@@ -436,5 +442,108 @@ func TestScheduledUpdateSplit(t *testing.T) {
 	}
 	if len(api.bodies) != 1 {
 		t.Errorf("refused changes were sent: %v", api.requests)
+	}
+}
+
+func TestImportTransactions(t *testing.T) {
+	bookings := []bankcsv.Booking{
+		{Date: "2026-11-20", Amount: -4000, Payee: "HOTELWESTFA"},
+		{Date: "2026-11-20", Amount: -4000, Payee: "HOTELWESTFA"},
+		{Date: "2026-11-16", Amount: -81390, Payee: "Lidl sagt Danke", Memo: "Lidl sagt Danke, Luebbecke"},
+		{Date: "2026-11-21", Amount: -4000, Payee: "PICNIC GMBH PI"},
+	}
+	payees := []ynab.Payee{
+		{ID: "p-lidl", Name: "Lidl"},
+		{ID: "p-li", Name: "Li"},
+		{ID: "p-picnic", Name: "Picnic"},
+		{ID: "p-transfer", Name: "HOTELWESTFA", TransferAccountID: new("a")},
+	}
+	got := importTransactions("acc", [][]bankcsv.Booking{bookings, bookings[:2]}, "2026-11-17", false, payees)
+	if len(got) != 3 {
+		t.Fatalf("got %d transactions, want 3 (one before --since, two in both exports)", len(got))
+	}
+	hotel := "CSV:-4000:2026-11-20:" + idHash("HOTELWESTFA", "")
+	for i, want := range []struct{ importID, payeeID, payeeName string }{
+		{hotel + ":1", "", "HOTELWESTFA"},
+		{hotel + ":2", "", "HOTELWESTFA"},
+		{"CSV:-4000:2026-11-21:" + idHash("PICNIC GMBH PI", "") + ":1", "p-picnic", ""},
+	} {
+		id, _ := got[i].ImportID.Get()
+		payeeID, _ := got[i].PayeeID.Get()
+		payeeName, _ := got[i].PayeeName.Get()
+		if id != want.importID || payeeID != want.payeeID || payeeName != want.payeeName {
+			t.Errorf("transaction %d: import id %q, payee %q/%q; want %+v", i, id, payeeID, payeeName, want)
+		}
+		if *got[i].Cleared != "cleared" || *got[i].Approved || *got[i].AccountID != "acc" {
+			t.Errorf("transaction %d: %+v", i, got[i])
+		}
+	}
+	// A booking keeps its id when another export holds other bookings of
+	// the same amount on the same day.
+	other := importTransactions("acc", [][]bankcsv.Booking{{{Date: "2026-11-20", Amount: -4000, Payee: "Other"}, bookings[0]}}, "", false, nil)
+	if a, b := other[1].ImportID, got[0].ImportID; a != b {
+		t.Errorf("import id depends on other bookings: %v, %v", a, b)
+	}
+	for _, tx := range append(got, other...) {
+		if id, _ := tx.ImportID.Get(); len(id) > 36 {
+			t.Errorf("import id %q longer than the API allows", id)
+		}
+	}
+	long := strings.Repeat("x", 600)
+	twins := importTransactions("acc", [][]bankcsv.Booking{
+		{{Date: "2026-11-20", Amount: -1, Payee: "P", Memo: long + "a"}},
+		{{Date: "2026-11-20", Amount: -1, Payee: "P", Memo: long + "b"}}}, "", false, nil)
+	if len(twins) != 2 {
+		t.Errorf("bookings that differ after the memo limit: %d imported, want 2", len(twins))
+	}
+	if memo, _ := twins[0].Memo.Get(); len(memo) != maxMemo {
+		t.Errorf("memo of %d characters sent", len(memo))
+	}
+	if p := knownPayee("Lidl sagt Danke", payees); p == nil || p.ID != "p-lidl" {
+		t.Errorf("knownPayee(Lidl sagt Danke) = %v, want the longest match", p)
+	}
+	if p := knownPayee("Lidlsagt", payees); p != nil {
+		t.Errorf("knownPayee matched inside a word: %v", p)
+	}
+}
+
+func TestImportCSVDryRun(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/card.csv"
+	data := "Belegdatum;Eingangstag;Verwendungszweck;Fremdwährung;Betrag;Kurs;Betrag;Währung\n" +
+		"3.12.2026;4.12.2026;REWE Markt, Berlin;EUR;-12,5;1,00000;-12,5;EUR\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{t: t}
+	out, err := run(t, api, "--dry-run", "tx", "import-csv", "--account", "checking", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, want := range []string{`"import_id": "CSV:-12500:2026-12-03:` + idHash("REWE Markt", "REWE Markt, Berlin") + `:1"`, `"payee_id": "` + reweID + `"`, `"approved": false`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run lacks %s:\n%s", want, out)
+		}
+	}
+	if len(api.requests) != 0 {
+		t.Errorf("dry run sent %v", api.requests)
+	}
+}
+
+func idHash(payee, memo string) string {
+	sum := sha256.Sum256([]byte(payee + "\x00" + memo))
+	return hex.EncodeToString(sum[:3])
+}
+
+func TestImportSummary(t *testing.T) {
+	sent := []ynab.SaveTransaction{{ImportID: ynab.Value("CSV:a")}, {ImportID: ynab.Value("CSV:b")}}
+	got := []ynab.TransactionDetail{
+		{TransactionSummary: ynab.TransactionSummary{ID: "user", MatchedTransactionID: new("imp-a")}},
+		{TransactionSummary: ynab.TransactionSummary{ID: "imp-a", ImportID: new("CSV:a"), MatchedTransactionID: new("user")}},
+		{TransactionSummary: ynab.TransactionSummary{ID: "imp-b", ImportID: new("CSV:b")}},
+	}
+	imported, matched, shown := importSummary(sent, got)
+	if imported != 2 || matched != 1 || len(shown) != 2 || shown[0].ID != "user" || shown[1].ID != "imp-b" {
+		t.Errorf("imported %d, matched %d, shown %+v", imported, matched, shown)
 	}
 }

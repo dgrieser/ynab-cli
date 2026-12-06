@@ -91,6 +91,28 @@ ynab tx create --json transactions.json              # one transaction, or an ar
 echo '[{"id":"0a1b2c3d-...","cleared":"cleared"}]' | ynab tx update-many --json -
 ```
 
+## Importing CSV exports
+
+Accounts YNAB cannot link, such as a Postbank credit card, can be filled from
+the CSV exports of online banking. `transactions import-csv` reads the
+Postbank exports of a current account ("Umsätze") and of a credit card
+("Kreditkartentransaktionen"):
+
+```shell
+ynab tx import-csv --account Mastercard ~/Downloads/Kreditkartentransaktionen_*.csv --dry-run
+ynab tx import-csv --account Mastercard ~/Downloads/Kreditkartentransaktionen_*.csv
+```
+
+Each booking gets an import id from its amount, date and text, so bookings
+already in YNAB are skipped and exports can be imported again, also when
+they overlap. The ids differ from those of YNAB's own file import and bank
+link, so use one or the other on an account.
+YNAB matches a new booking to a transaction entered by hand or from a
+schedule on the same account, with the same amount and a date at most 10
+days apart. A booking goes to an existing payee whose name its merchant
+starts with ("Lidl sagt Danke" to "Lidl"); others get a new payee. The
+bookings are cleared and left for review in YNAB unless `--approved`.
+
 ## Commands
 
 | Command | Operations |
@@ -103,6 +125,7 @@ echo '[{"id":"0a1b2c3d-...","cleared":"cleared"}]' | ynab tx update-many --json 
 | `months list \| get` | plan months |
 | `money-movements list \| groups` | money moved between categories, also by month |
 | `transactions list \| get \| create \| update \| update-many \| approve \| delete` | transactions, listed for the plan or by account, category, payee or month |
+| `transactions import-csv` | bookings of a bank or credit card CSV export |
 | `scheduled list \| get \| create \| update \| delete` | scheduled transactions |
 | `payees list \| get \| create \| update \| delete` | payees |
 | `payee-locations list \| get` | payee locations, of all payees or one |
