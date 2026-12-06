@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goccy/go-yaml"
 	"github.com/mittwald/cli-kit/notice"
 	"github.com/spf13/cobra"
 
@@ -23,6 +24,7 @@ import (
 // fetched is what 'ynab-fints fetch' prints.
 type fetched struct {
 	Since    string           `json:"since"`
+	Until    string           `json:"until"`
 	Accounts []fetchedAccount `json:"accounts"`
 }
 
@@ -35,13 +37,22 @@ type fetchedAccount struct {
 	// the account to; empty for an account that is not mapped.
 	YNABAccount string            `json:"ynab_account"`
 	Bookings    []bankcsv.Booking `json:"bookings"`
+	// Statement is what the bank says about the statements of a card.
+	Statement *cardStatement `json:"statement"`
+}
+
+type cardStatement struct {
+	Balance       *int64 `json:"balance"`
+	BalanceDate   string `json:"balance_date"`
+	LastStatement string `json:"last_statement"`
+	NextStatement string `json:"next_statement"`
 }
 
 func (a *app) transactionsSyncCommand() *cobra.Command {
 	var (
-		since, input, fetcher string
-		approved              bool
-		matchDays             int
+		since, input, config string
+		showConfig           bool
+		flagged              syncSettings
 	)
 	cmd := &cobra.Command{
 		Use:   "sync",
@@ -54,9 +65,46 @@ where the bank wants one.
 
 A booking YNAB holds already is left out: one an earlier sync imported, or
 one with a transaction from the bank link or import-csv with the same amount
-and a date at most --match-days apart. The others are imported as import-csv does:
-YNAB matches them to transactions entered by hand or from a schedule. The
-bookings are cleared, and left for review unless --approved.
+and a date at most match_days apart. The others are imported as import-csv
+does: YNAB matches them to transactions entered by hand or from a schedule
+of the same amount. The bookings are cleared, and left for review unless
+approved.
+
+What was planned in YNAB is brought in line with what the bank booked:
+
+  Planned transactions   A transaction entered by hand or from a schedule,
+                         not cleared yet, takes the amount and date of the
+                         booking it stands for where the bank booked another
+                         amount: one of the same payee within
+                         planned.tolerance percent, at most match_days apart.
+  Memos                  The memo of a planned transaction or an estimate
+                         picks out its bookings where the payee differs:
+                         "match: REGEX" (memo.key) for the bank name and memo
+                         of the booking, or a reference such as a customer
+                         number that both memos hold (memo.references).
+  Estimates              An outflow flagged estimates.flag, or with one of
+                         estimates.memo_words in its memo, stands for
+                         spending still to come until the next card statement
+                         (elsewhere for estimates.days). New bookings of its
+                         payee, or else its category, use it up; what is left
+                         is deleted once the period is over. A transfer
+                         marked so is a planned payment: it takes the amount
+                         of a booking within planned.payment_tolerance.
+  Card payments          The payment of a card statement, planned as a
+                         transfer into the card (entered, or scheduled once)
+                         at most cards.payment_days after the statement,
+                         takes what the card owes at the end of the
+                         statement period: an estimate while it runs, the
+                         amount due once it is over. Statements close on the
+                         days the bank names, or on cards.statement_day.
+
+The settings come from the file sync.yaml in the configuration directory
+(~/.config/ynab-cli), or from --config or $YNAB_SYNC_CONFIG. Its section
+accounts holds settings of single YNAB accounts. The flags override both.
+--show-config prints the settings with every key, to start the file from.
+
+Card accounts are synced first, so their payments are set before the
+current account books them. --dry-run shows every change without making it.
 
 Do not sync an account YNAB links to the bank: both would import its
 bookings.`,
@@ -65,8 +113,29 @@ bookings.`,
   ynab-fints fetch > bookings.json && ynab transactions sync --input bookings.json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if matchDays < 0 {
-				return errors.New("--match-days must not be negative")
+			named := config != "" || os.Getenv("YNAB_SYNC_CONFIG") != ""
+			if config == "" {
+				var err error
+				if config, err = syncConfigPath(); err != nil {
+					return err
+				}
+			}
+			cfg, err := loadSyncSettings(config, named)
+			if err != nil {
+				return err
+			}
+			override := flagOverrides(cmd, flagged)
+			override(&cfg)
+			if err := cfg.check(); err != nil {
+				return err
+			}
+			if showConfig {
+				out, err := yaml.Marshal(cfg)
+				if err != nil {
+					return err
+				}
+				_, err = a.out.Write(out)
+				return err
 			}
 			from := ""
 			if since != "" {
@@ -77,14 +146,14 @@ bookings.`,
 				from = d
 			}
 			var data []byte
-			var partial, err error
+			var partial error
 			if input != "" {
 				data, err = os.ReadFile(input)
 			} else {
 				if from == "" {
 					from, _ = parseDate("30d")
 				}
-				data, partial, err = runFetcher(a.ctx, fetcher, from)
+				data, partial, err = runFetcher(a.ctx, cfg.Fetcher, from)
 			}
 			if err != nil {
 				return err
@@ -103,40 +172,51 @@ bookings.`,
 			if from == "" {
 				from = f.Since
 			}
-			txs, err := a.syncTransactions(f, from, approved, matchDays)
-			if err != nil {
-				return err
+			if f.Until == "" {
+				f.Until = time.Now().Format(time.DateOnly)
 			}
-			if len(txs) == 0 {
-				notice.Infof("nothing to import")
-				return nil
-			}
-			c, err := a.api()
-			if err != nil {
-				return err
-			}
-			plan, err := a.planRef()
-			if err != nil {
-				return err
-			}
-			req := ynab.PostTransactionsWrapper{Transactions: txs}
-			res, err := c.CreateTransactions(a.ctx, plan, req)
-			if err != nil {
-				return err
-			}
-			imported, matched, shown := importSummary(req.Transactions, res.Transactions)
-			notice.Infof("%d new, %d of them matched to existing transactions, %d already imported",
-				imported, matched, len(res.DuplicateImportIDs))
-			return a.emit(res, func() error { return a.transactionTable(shown) })
+			return a.syncAccounts(f, from, cfg, override)
 		},
 	}
 	flags := cmd.Flags()
 	flags.StringVar(&since, "since", "", "only bookings on or after this date (default: 30 days ago, or the date the --input was fetched from)")
 	flags.StringVar(&input, "input", "", "read the bookings from this output of 'ynab-fints fetch' instead of running it")
-	flags.StringVar(&fetcher, "fetcher", "ynab-fints", "the ynab-fints program to run")
-	flags.BoolVar(&approved, "approved", false, "approve the bookings instead of leaving them for review")
-	flags.IntVar(&matchDays, "match-days", 5, "how many days apart a booking and an imported transaction may be dated to count as one")
+	flags.StringVar(&config, "config", "", "read the settings from this file (default: sync.yaml in ~/.config/ynab-cli)")
+	flags.BoolVar(&showConfig, "show-config", false, "print the settings and exit")
+	d := defaultSyncSettings()
+	flags.StringVar(&flagged.Fetcher, "fetcher", d.Fetcher, "the ynab-fints program to run (fetcher)")
+	flags.BoolVar(&flagged.Approved, "approved", d.Approved, "approve the bookings instead of leaving them for review (approved)")
+	flags.IntVar(&flagged.MatchDays, "match-days", d.MatchDays, "how many days apart a booking and a transaction in YNAB may be dated to count as one (match_days)")
+	flags.StringVar(&flagged.Estimates.Flag, "estimate-flag", d.Estimates.Flag, `the flag that marks an estimate; "" for the memo only (estimates.flag)`)
+	flags.IntVar(&flagged.Cards.StatementDay, "statement-day", d.Cards.StatementDay, "the day of the month card statements close on, where the bank does not say (cards.statement_day)")
+	flags.IntVar(&flagged.Cards.PaymentDays, "payment-days", d.Cards.PaymentDays, "how many days after a card statement its payment may be planned (cards.payment_days)")
 	return cmd
+}
+
+// flagOverrides returns what sets the settings of the flags given in
+// flagged over the others.
+func flagOverrides(cmd *cobra.Command, flagged syncSettings) func(*syncSettings) {
+	changed := cmd.Flags().Changed
+	return func(s *syncSettings) {
+		if changed("fetcher") {
+			s.Fetcher = flagged.Fetcher
+		}
+		if changed("approved") {
+			s.Approved = flagged.Approved
+		}
+		if changed("match-days") {
+			s.MatchDays = flagged.MatchDays
+		}
+		if changed("estimate-flag") {
+			s.Estimates.Flag = flagged.Estimates.Flag
+		}
+		if changed("statement-day") {
+			s.Cards.StatementDay = flagged.Cards.StatementDay
+		}
+		if changed("payment-days") {
+			s.Cards.PaymentDays = flagged.Cards.PaymentDays
+		}
+	}
 }
 
 // runFetcher runs 'ynab-fints fetch', which may ask for the PIN and an
@@ -160,57 +240,28 @@ func runFetcher(ctx context.Context, fetcher, since string) (out []byte, partial
 	return buf.Bytes(), nil, nil
 }
 
-// syncTransactions turns the fetched bookings of each mapped account into
-// transactions to import, without those YNAB holds already.
-func (a *app) syncTransactions(f fetched, from string, approved bool, matchDays int) ([]ynab.SaveTransaction, error) {
-	var payees []ynab.Payee
-	var c *ynab.Client
-	var plan string
-	var txs []ynab.SaveTransaction
-	for _, fa := range f.Accounts {
-		if fa.YNABAccount == "" {
-			notice.Warnf("%s (%s): not mapped to a YNAB account, left out", fa.ID, fa.Name)
-			continue
-		}
-		if c == nil {
-			var err error
-			if c, err = a.api(); err != nil {
-				return nil, err
-			}
-			if plan, err = a.planRef(); err != nil {
-				return nil, err
-			}
-			if payees, err = a.payeeList(); err != nil {
-				return nil, err
-			}
-		}
-		acc, err := a.findAccount(fa.YNABAccount)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", fa.ID, err)
-		}
-		all := importTransactions(syncPrefix, acc.ID, [][]bankcsv.Booking{fa.Bookings}, from, approved, payees)
-		if len(all) == 0 {
-			notice.Infof("%s: no bookings", acc.Name)
-			continue
-		}
-		existing, err := c.GetTransactionsByAccount(a.ctx, plan, acc.ID,
-			ynab.TransactionFilter{SinceDate: addDays(earliest(all), -matchDays)})
-		if err != nil {
-			return nil, err
-		}
-		fresh := unimported(all, existing.Transactions, matchDays)
-		notice.Infof("%s: %d fetched, %d of them in YNAB already", acc.Name, len(all), len(all)-len(fresh))
-		txs = append(txs, fresh...)
-	}
-	return txs, nil
-}
-
 // unimported returns the transactions of txs that have no counterpart among
 // the imported transactions of existing: one with the same import id, or else
 // one imported otherwise (bank link, import-csv) with the same amount, dated
 // at most days apart. Each existing transaction stands for one transaction of
 // txs.
 func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int) []ynab.SaveTransaction {
+	var out []ynab.SaveTransaction
+	for n, i := range pairImports(txs, existing, days) {
+		if i < 0 {
+			out = append(out, txs[n])
+		}
+	}
+	return out
+}
+
+// pairImports gives for each of txs the index of the transaction of
+// existing that holds it, as unimported tells, or -1.
+func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int) []int {
+	pair := make([]int, len(txs))
+	for n := range pair {
+		pair[n] = -1
+	}
 	used := make([]bool, len(existing))
 	// A transaction imported with the same id is the booking itself; pair
 	// those first, so a twin cannot take its place.
@@ -224,7 +275,7 @@ func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, d
 	for n, tx := range txs {
 		id, _ := tx.ImportID.Get()
 		if i, ok := byID[id]; ok && !used[i] {
-			used[i], known[n] = true, true
+			used[i], known[n], pair[n] = true, true, i
 		}
 	}
 	// The rest pair by amount and date. Taken in order of date, each booking
@@ -253,17 +304,11 @@ func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, d
 			if used[i] || e.Amount != *tx.Amount || dayGap(e.Date, *tx.Date) > days {
 				continue
 			}
-			used[i], known[n] = true, true
+			used[i], known[n], pair[n] = true, true, i
 			break
 		}
 	}
-	var out []ynab.SaveTransaction
-	for n, tx := range txs {
-		if !known[n] {
-			out = append(out, tx)
-		}
-	}
-	return out
+	return pair
 }
 
 func earliest(txs []ynab.SaveTransaction) string {

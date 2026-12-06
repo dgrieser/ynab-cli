@@ -28,6 +28,8 @@ def test_parse_hikku():
     assert st.card_number == "5415000011112222"
     assert st.balance == Decimal("-1237.34")
     assert st.balance_date == datetime.date(2026, 12, 10)
+    assert st.last_statement == datetime.date(2026, 11, 10)
+    assert st.next_statement == datetime.date(2026, 12, 10)
     assert len(st.bookings) == 2
     mols, picnic = st.bookings
     assert mols.date == datetime.date(2026, 10, 27)
@@ -114,3 +116,10 @@ def test_request_factory():
     with pytest.raises(Exception, match="no HKKKU version 1"):
         creditcard.request_factory(FakeClient(b"HIKKUS:10:2:4+1+1+0+180:J:J:J'"), "5415", None,
                                    "10010010", None, None)
+
+
+def test_parse_hikku_bad_statement_dates():
+    data = HIKKU.replace(b"+20261110+20261210", b"+20260230+00000000")
+    st = parse_hikku(segments(data))
+    assert st.last_statement is None and st.next_statement is None
+    assert len(st.bookings) == 2

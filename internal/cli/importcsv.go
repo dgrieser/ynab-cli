@@ -134,12 +134,8 @@ func importTransactions(prefix, accountID string, exports [][]bankcsv.Booking, f
 	taken := map[string]bool{}
 	var txs []ynab.SaveTransaction
 	for _, bookings := range exports {
-		seen := map[string]int{}
-		for _, b := range bookings {
-			sum := sha256.Sum256([]byte(b.Payee + "\x00" + b.Memo))
-			key := fmt.Sprintf("%d:%s:%s", b.Amount, b.Date, hex.EncodeToString(sum[:3]))
-			seen[key]++
-			id := fmt.Sprintf("%s:%s:%d", prefix, key, seen[key])
+		for i, id := range importIDs(prefix, bookings) {
+			b := bookings[i]
 			if taken[id] || (from != "" && b.Date < from) {
 				continue
 			}
@@ -148,6 +144,19 @@ func importTransactions(prefix, accountID string, exports [][]bankcsv.Booking, f
 		}
 	}
 	return txs
+}
+
+// importIDs gives the import id of each of the bookings of one export.
+func importIDs(prefix string, bookings []bankcsv.Booking) []string {
+	seen := map[string]int{}
+	ids := make([]string, len(bookings))
+	for i, b := range bookings {
+		sum := sha256.Sum256([]byte(b.Payee + "\x00" + b.Memo))
+		key := fmt.Sprintf("%d:%s:%s", b.Amount, b.Date, hex.EncodeToString(sum[:3]))
+		seen[key]++
+		ids[i] = fmt.Sprintf("%s:%s:%d", prefix, key, seen[key])
+	}
+	return ids
 }
 
 func importTransaction(accountID, id string, b bankcsv.Booking, approved bool, payees []ynab.Payee) ynab.SaveTransaction {

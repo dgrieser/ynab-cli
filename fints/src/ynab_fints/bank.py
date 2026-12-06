@@ -238,9 +238,11 @@ class Session:
         return out
 
     def fetch(self, account: Account, start: datetime.date, end: datetime.date,
-              raw_dir: Path | None = None) -> list[dict]:
+              raw_dir: Path | None = None) -> tuple[list[dict], dict | None]:
+        """Returns the bookings, and for a card what the bank says about its
+        statements."""
         if account.kind == "giro":
-            return self._fetch_giro(account, start, end)
+            return self._fetch_giro(account, start, end), None
         if account.kind == "card":
             return self._fetch_card(account, start, end, raw_dir)
         raise FinTSUnsupportedOperation(f"{account.id}: the bank offers no bookings of this account")
@@ -256,7 +258,7 @@ class Session:
             txs = [Transaction(t) for s in booked for t in camt053_to_dict(s)]
         return [bk.from_statement(t) for t in txs]
 
-    def _fetch_card(self, account: Account, start, end, raw_dir: Path | None) -> list[dict]:
+    def _fetch_card(self, account: Account, start, end, raw_dir: Path | None) -> tuple[list[dict], dict]:
         c = self.client
         factory = creditcard.request_factory(c, account.account_number, account.subaccount,
                                              self.cfg.bank_code, start, end)
@@ -268,4 +270,4 @@ class Session:
             (raw_dir / f"{account.id}.hikku.txt").write_text(
                 "\n".join(repr(s) for s in segments or []), encoding="utf-8")
         statement = creditcard.parse_hikku(segments or [])
-        return [bk.from_card(b) for b in statement.bookings]
+        return [bk.from_card(b) for b in statement.bookings], bk.statement_info(statement)

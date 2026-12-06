@@ -79,7 +79,14 @@ account, `sync` then:
    them to transactions you entered by hand or from a schedule, as with
    `import-csv`.
 
-The bookings are cleared, and left for review unless `--approved`.
+The bookings are cleared, and left for review unless `--approved`. Then
+`sync` brings planned transactions, estimates and card payments in line with
+the bookings; the main [README](../README.md#syncing-with-the-bank-over-fints)
+tells how.
+
+For a card, `fetch` also prints what the bank says about its statements: the
+balance and the days of the last and the next statement. Each card booking
+says whether it was `billed` on a statement yet.
 
 Fetching and importing can also be done in two steps:
 

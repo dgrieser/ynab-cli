@@ -138,6 +138,9 @@ type fakeAPI struct {
 	requests []string
 	bodies   []map[string]any
 	queries  []string
+	// extra answers requests the fixed answers below do not, or differently:
+	// it returns the data and true.
+	extra func(method, path string) (string, bool)
 }
 
 const (
@@ -164,6 +167,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.bodies = append(f.bodies, body)
 	}
 	data := ""
+	if f.extra != nil {
+		if d, ok := f.extra(r.Method, path); ok {
+			_, _ = io.WriteString(w, `{"data":`+d+`}`)
+			return
+		}
+	}
 	switch {
 	case r.Method == http.MethodGet && path == "/plans":
 		data = `{"plans":[{"id":"eeeeeeee-0000-0000-0000-000000000001","name":"Household"}]}`
@@ -213,6 +222,10 @@ func run(t *testing.T, api *fakeAPI, args ...string) (string, error) {
 	t.Setenv(envBaseURL, srv.URL+"/v1")
 	t.Setenv(envToken, "test-token")
 	t.Setenv(envPlan, "")
+	if os.Getenv("YNAB_SYNC_CONFIG") == "" {
+		t.Setenv("YNAB_SYNC_CONFIG", "")
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	}
 	root := Root()
 	var out bytes.Buffer
 	root.SetOut(&out)
@@ -653,8 +666,8 @@ func TestSyncInput(t *testing.T) {
 			t.Errorf("dry run holds %s, before --since or of an unmapped account:\n%s", unwanted, out)
 		}
 	}
-	if !strings.Contains(strings.Join(api.queries, " "), "since_date=2026-11-27") {
-		t.Errorf("existing transactions not read from 5 days before the first booking: %v", api.queries)
+	if !strings.Contains(strings.Join(api.queries, " "), "since_date=2026-10-06") {
+		t.Errorf("existing transactions not read from 45 days before --since: %v", api.queries)
 	}
 }
 

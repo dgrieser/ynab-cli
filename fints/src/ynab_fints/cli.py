@@ -127,20 +127,23 @@ def cmd_fetch(args) -> int:
                 failed = True
                 continue
             try:
-                bookings = s.fetch(a, since, until, args.raw_dir)
+                bookings, statement = s.fetch(a, since, until, args.raw_dir)
             except (FinTSError, ValueError, creditcard.ParseError) as e:
                 print(f"ynab-fints: {account_id}: {e}", file=sys.stderr)
                 failed = True
                 continue
             # Not every bank honours the date range.
             bookings = [b for b in bookings if since.isoformat() <= b["date"] <= until.isoformat()]
-            out.append({
+            entry = {
                 "id": a.id,
                 "kind": a.kind,
                 "name": a.name,
                 "ynab_account": cfg.accounts.get(a.id),
                 "bookings": bookings,
-            })
+            }
+            if statement:
+                entry["statement"] = statement
+            out.append(entry)
             print(f"{a.id} ({a.name}): {len(bookings)} bookings", file=sys.stderr)
     json.dump({"since": since.isoformat(), "until": until.isoformat(), "accounts": out},
               sys.stdout, ensure_ascii=False, indent=2)

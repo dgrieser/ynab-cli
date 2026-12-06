@@ -16,7 +16,7 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 
-from .creditcard import CardBooking
+from .creditcard import CardBooking, CardStatement
 
 
 def milliunits(amount: Decimal) -> int:
@@ -54,7 +54,23 @@ def from_card(b: CardBooking) -> dict:
     if b.original_amount is not None and b.original_currency and b.original_currency != b.currency:
         memo += f" ({_german(b.original_amount)} {b.original_currency})"
     payee = card_payee(b.text) or b.merchant
-    return _booking(b.date, b.amount, payee, memo, b.reference)
+    out = _booking(b.date, b.amount, payee, memo, b.reference)
+    if b.billed is not None:
+        out["billed"] = b.billed
+    return out
+
+
+def statement_info(st: CardStatement) -> dict:
+    """What the bank says about the statements of a card: its balance, and
+    the days of the last and the next statement. Unknown fields are left out."""
+    out = {}
+    if st.balance is not None:
+        out["balance"] = milliunits(st.balance)
+    for key, day in (("balance_date", st.balance_date), ("last_statement", st.last_statement),
+                     ("next_statement", st.next_statement)):
+        if day is not None:
+            out[key] = day.isoformat()
+    return out
 
 
 def from_statement(t) -> dict:

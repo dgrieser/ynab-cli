@@ -40,6 +40,9 @@ type Booking struct {
 	Payee string `json:"payee"`
 	// Memo holds the rest of what the export says about the booking.
 	Memo string `json:"memo"`
+	// Billed tells, for a card, whether a statement holds the booking yet;
+	// nil where the source does not say.
+	Billed *bool `json:"billed,omitempty"`
 }
 
 // layout describes the columns of a format.

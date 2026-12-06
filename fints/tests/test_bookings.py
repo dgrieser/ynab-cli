@@ -29,12 +29,13 @@ def test_from_card_foreign():
         "payee": "MOLS BOLSJER",
         "memo": "MOLS BOLSJER, 8400 Ebeltoft, DNK, DNK (-270 DKK)",
         "reference": "REF1",
+        "billed": True,
     }
 
 
 def test_from_card_merchant_fallback():
     b = parse_entry("5415:20261027::::::::1,5:EUR:C::::::::::Shop::N:")
-    assert bk.from_card(b) == {"date": "2026-10-27", "amount": 1500, "payee": "Shop", "memo": ""}
+    assert bk.from_card(b) == {"date": "2026-10-27", "amount": 1500, "payee": "Shop", "memo": "", "billed": False}
 
 
 def test_from_statement():
@@ -66,3 +67,17 @@ def test_from_statement_without_name():
 def test_milliunits_rejects_fractions():
     with pytest.raises(ValueError):
         bk.milliunits(Decimal("1.2345"))
+
+
+def test_statement_info():
+    from ynab_fints.creditcard import CardStatement
+    st = CardStatement("5415", Decimal("-1237.34"), datetime.date(2026, 12, 10), [],
+                       datetime.date(2026, 11, 10), datetime.date(2026, 12, 10))
+    assert bk.statement_info(st) == {"balance": -1237340, "balance_date": "2026-12-10",
+                                     "last_statement": "2026-11-10", "next_statement": "2026-12-10"}
+    assert bk.statement_info(CardStatement("5415", None, None, [])) == {}
+
+
+def test_from_card_billed_unknown():
+    b = parse_entry("5415:20261027::::::::1,5:EUR:C::::::::::Shop:::")
+    assert "billed" not in bk.from_card(b)

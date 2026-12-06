@@ -52,7 +52,8 @@ class CardBooking:
     text: str
     country: str
     merchant: str
-    billed: bool
+    # whether a statement holds the booking yet; None where the bank does not say
+    billed: bool | None
     reference: str
 
     @property
@@ -70,6 +71,9 @@ class CardStatement:
     balance: Decimal | None
     balance_date: datetime.date | None
     bookings: list[CardBooking]
+    #: The day of the last statement and of the next one, where the bank says.
+    last_statement: datetime.date | None = None
+    next_statement: datetime.date | None = None
 
 
 def account_required(client) -> bool:
@@ -124,6 +128,7 @@ def find_hkkku(client):
 def parse_hikku(segments) -> CardStatement:
     """Reads the HIKKU segments of one request, continuations included."""
     card, balance, balance_date, bookings = "", None, None, []
+    last_statement = next_statement = None
     for i, seg in enumerate(segments):
         values = _raw(seg)
         if not values:
@@ -134,11 +139,14 @@ def parse_hikku(segments) -> CardStatement:
                 b = values[2]
                 balance = _signed(_amount(b[1]), _text(b[0]))
                 balance_date = _date(b[3]) if len(b) > 3 else None
+            if len(values) > 4:
+                last_statement = _optional_date(values[3])
+                next_statement = _optional_date(values[4])
         for entry in values[5:]:
             if entry is None or entry == "":
                 continue
             bookings.append(parse_entry(entry))
-    return CardStatement(card, balance, balance_date, bookings)
+    return CardStatement(card, balance, balance_date, bookings, last_statement, next_statement)
 
 
 def parse_entry(entry) -> CardBooking:
@@ -170,7 +178,7 @@ def parse_entry(entry) -> CardBooking:
         text=" ".join(t for t in lines if t),
         country=fields[20].strip(),
         merchant=" ".join(fields[21].split()),
-        billed=fields[23] == "J",
+        billed={"J": True, "N": False}.get(fields[23].strip().upper()),
         reference=fields[24].strip(),
     )
 
@@ -220,6 +228,14 @@ def _signed(amount: Decimal | None, marker) -> Decimal | None:
 
 
 _DATE = re.compile(r"^\d{8}$")
+
+
+def _optional_date(s) -> datetime.date | None:
+    """A date the bookings do not depend on: None where it cannot be read."""
+    try:
+        return _date(s)
+    except (ParseError, ValueError):
+        return None
 
 
 def _date(s) -> datetime.date | None:

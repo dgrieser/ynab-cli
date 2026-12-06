@@ -136,8 +136,110 @@ ynab tx sync
 BestSign approval when the bank wants one. `sync` leaves out bookings YNAB
 already holds: those an earlier sync imported, and those with a transaction
 from the bank link or `import-csv` with the same amount and a date at most
-`--match-days` apart. It imports the rest the way `import-csv`
-does. Do not sync an account that YNAB itself links to the bank.
+`match_days` apart. It imports the rest the way `import-csv`
+does. Do not sync an account that YNAB itself links to the bank: unlink it in
+YNAB once `sync` works for it.
+
+`sync` also brings what you planned in line with what the bank booked. Card
+accounts are synced first, so their payments are set before the current
+account books them.
+
+- **Planned transactions.** A transaction entered by hand or from a schedule
+  and not yet cleared takes the amount and date of its booking when the bank
+  booked a different amount. The booking must be of the same payee, within
+  `planned.tolerance` (30 %) of the amount and at most `match_days` apart. A
+  bank name counts as the same payee when earlier imports of it got that YNAB
+  payee, so "Familienkasse" finds "Kindergeld", or when `payees.aliases`
+  says so. YNAB then matches the import to it.
+- **Memos.** The memo of a planned transaction or an estimate can pick out
+  its bookings when the payee names differ. `match: aral|shell` in the memo
+  (`memo.key`) is a regular expression for the bank name and memo of the
+  booking, case ignored, up to a `;` or the end of the memo; such a pair
+  may be off by `memo.tolerance` percent where that allows more than
+  `planned.tolerance` or `planned.payment_tolerance`. A reference in
+  the memo, such as a customer or contract number of at least six letters and
+  digits (`memo.reference_length`), matches a booking whose memo holds it
+  too.
+- **Estimates.** An outflow flagged orange (`estimates.flag`), or with one of
+  `estimates.memo_words` ("Schätzung", "Platzhalter", ...) in its memo, stands
+  for spending still to come. On a card that is until the next statement;
+  elsewhere it is for `estimates.days`. New bookings of its payee, or else of
+  its category, use it up. What is left is deleted once the period is over,
+  which on a card means once the bank has made the statement. A transfer
+  marked this way is a planned card payment, and it takes the amount of a
+  booking within `planned.payment_tolerance` (50 %) of it.
+- **Card payments.** The payment of a card statement is planned as a transfer
+  into the card, entered or scheduled once, at most `cards.payment_days` (25)
+  after the statement. It takes what the card owes at the end of the
+  statement period: an estimate, including the estimates and scheduled
+  transactions still standing, while the period runs, and the amount due once
+  it is over. Bookings the bank has not billed yet count for the next
+  statement. Statements close on the days the bank names, or on
+  `cards.statement_day` (10).
+
+`--dry-run` lists every change without making it.
+
+### Settings
+
+`sync` reads its settings from `~/.config/ynab-cli/sync.yaml`, or from the
+file `--config` or `$YNAB_SYNC_CONFIG` names. Every key is optional; a key
+the file misspells is an error. The section `accounts` holds settings of
+single YNAB accounts, which go over the others. The flags `--approved`,
+`--match-days`, `--estimate-flag`, `--statement-day`, `--payment-days` and
+`--fetcher` go over both. `ynab tx sync --show-config` prints the settings in
+effect, with every key. The defaults:
+
+```yaml
+fetcher: ynab-fints     # the ynab-fints program to run
+approved: false         # approve the bookings instead of leaving them for review
+match_days: 5           # how far apart a booking and its transaction in YNAB may be
+look_back_days: 45      # how far before the first booking to read the planned transactions
+ynab_match_days: 10     # how far apart YNAB itself matches an import of the same amount
+payees:
+  min_word_length: 3    # the first word this long of a name must be in the other name
+  learn_aliases: true   # a bank name stands for the YNAB payees earlier imports of it got
+  aliases: {}           # YNAB payee: [regular expressions of bank names], case ignored
+memo:
+  key: "match:"         # "match: REGEX" in a memo picks out bookings; "" for none
+  references: true      # a reference in the memo picks out bookings that hold it
+  reference_length: 6   # letters and digits, with a digit in it
+  tolerance: 50         # percent a pair picked out by "match:" may be off
+planned:
+  adjust: true          # planned transactions take the amount the bank booked
+  tolerance: 30         # percent, for a transaction of the same payee
+  payment_tolerance: 50 # percent, for a planned payment (transfer)
+estimates:
+  enabled: true         # bookings use up estimates
+  flag: orange          # the flag that marks an estimate; "" for none
+  memo_words: [schätzung, schaetzung, platzhalter, estimate]
+  days: 5               # how long an estimate stands outside a card
+  by_payee: true        # bookings of its payee use it up
+  by_category: true     # then bookings of its category
+  delete_when_over: true
+  settle_days: 3        # days after a period without a bank statement until it counts as over
+cards:
+  statement_day: 10     # where the bank does not name the statement days
+  payment_days: 25      # how long after a statement its payment may be planned
+  settle_payments: true # set the planned payments to what the card owes
+  unbilled_to_next: true
+accounts: {}
+```
+
+For example:
+
+```yaml
+payees:
+  aliases:
+    Kindergeld: ['familienkasse']
+accounts:
+  Mastercard:
+    cards:
+      statement_day: 10
+      payment_days: 7
+  Konto:
+    estimates:
+      days: 10
+```
 
 ## Commands
 
