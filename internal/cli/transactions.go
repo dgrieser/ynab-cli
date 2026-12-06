@@ -18,6 +18,10 @@ import (
 // defaultSince is how far back transaction listings go without --since.
 const defaultSince = "30d"
 
+// allSince is the since date of --all: without one, the API returns only the
+// transactions of the last year.
+const allSince = "1970-01-01"
+
 func (a *app) transactionsCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "transactions",
@@ -53,8 +57,11 @@ rows of their own.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			f := ynab.TransactionFilter{Type: typ.Value(), LastKnowledge: lastKnowledge}
-			if since == "" && month == "" && !cmd.Flags().Changed("last-knowledge") && !all {
+			if since == "" && month == "" && !cmd.Flags().Changed("last-knowledge") {
 				since = defaultSince
+				if all {
+					since = allSince
+				}
 			}
 			var err error
 			byMonth := month != "" && account == "" && category == "" && payee == ""

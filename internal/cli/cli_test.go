@@ -262,6 +262,10 @@ func TestTransactionsListShowsSplits(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &res); err != nil || res.ServerKnowledge != 3 || len(res.Transactions) != 1 {
 		t.Errorf("json output %q: %v", out, err)
 	}
+	// without a since date the API returns only the last year
+	if last := api.queries[len(api.queries)-1]; !strings.HasSuffix(last, "/transactions?since_date="+allSince) {
+		t.Errorf("--all request = %s", last)
+	}
 }
 
 func TestTransactionsCreateResolvesNames(t *testing.T) {
@@ -416,6 +420,18 @@ func TestJSONKeepsNull(t *testing.T) {
 	out, err = run(t, api, "--dry-run", "tx", "update", "t1", "--flag", "none")
 	if err == nil || !strings.Contains(out, `"flag_color": null`) {
 		t.Errorf("--flag none: err = %v, output:\n%s", err, out)
+	}
+}
+
+func TestScheduledCreateFrequency(t *testing.T) {
+	api := &fakeAPI{t: t}
+	out, err := run(t, api, "--dry-run", "scheduled", "create", "--account", "checking", "--date", "2027-01-15", "--outflow", "5")
+	if err == nil || !strings.Contains(err.Error(), "dry run") {
+		t.Fatalf("err = %v", err)
+	}
+	// the API requires a frequency
+	if !strings.Contains(out, `"frequency": "never"`) {
+		t.Errorf("output:\n%s", out)
 	}
 }
 

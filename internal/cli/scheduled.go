@@ -230,6 +230,10 @@ func (a *app) scheduledCreateCommand() *cobra.Command {
 				if err := f.apply(cmd, a, &req.ScheduledTransaction); err != nil {
 					return err
 				}
+				if req.ScheduledTransaction.Frequency == nil {
+					// the API requires it
+					req.ScheduledTransaction.Frequency = new("never")
+				}
 			}
 			c, err := a.api()
 			if err != nil {
