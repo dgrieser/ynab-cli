@@ -174,6 +174,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch {
+	case r.Method == http.MethodGet && path == "/user":
+		data = `{"user":{"id":"u1"}}`
 	case r.Method == http.MethodGet && path == "/plans":
 		data = `{"plans":[{"id":"eeeeeeee-0000-0000-0000-000000000001","name":"Household"}]}`
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/accounts"):
@@ -599,7 +601,7 @@ func TestUnimported(t *testing.T) {
 		existing("2026-12-03", -2000, new("CSV:x"), true),
 		existing("2026-12-14", -3000, new("CSV:y"), false),
 		existing("2026-12-05", -5000, new("CSV:z"), false),
-	}, 5)
+	}, 5, syncPrefix)
 	var dates []string
 	for _, g := range got {
 		dates = append(dates, *g.Date)
@@ -613,21 +615,21 @@ func TestUnimported(t *testing.T) {
 	synced.ImportID = ynab.Value("FTS:synced")
 	twin := tx("2026-12-09", -700)
 	got = unimported([]ynab.SaveTransaction{twin, synced},
-		[]ynab.TransactionDetail{existing("2026-12-10", -700, new("FTS:synced"), false)}, 5)
+		[]ynab.TransactionDetail{existing("2026-12-10", -700, new("FTS:synced"), false)}, 5, syncPrefix)
 	if len(got) != 1 || *got[0].Date != "2026-12-09" {
 		t.Errorf("unimported = %+v, want the new twin", got)
 	}
 	// An earlier sync of another booking, before the dates fetched, is not
 	// this one.
 	got = unimported([]ynab.SaveTransaction{tx("2026-12-03", -900)},
-		[]ynab.TransactionDetail{existing("2026-12-01", -900, new("FTS:-900:2026-12-01:abc:1"), false)}, 5)
+		[]ynab.TransactionDetail{existing("2026-12-01", -900, new("FTS:-900:2026-12-01:abc:1"), false)}, 5, syncPrefix)
 	if len(got) != 1 {
 		t.Errorf("unimported = %+v, want the new booking", got)
 	}
 	// Overlapping windows: the 4th takes the 1st, so the 9th can take the 5th.
 	got = unimported([]ynab.SaveTransaction{tx("2026-12-09", -800), tx("2026-12-04", -800)},
 		[]ynab.TransactionDetail{existing("2026-12-05", -800, new("CSV:a"), false),
-			existing("2026-12-01", -800, new("CSV:b"), false)}, 5)
+			existing("2026-12-01", -800, new("CSV:b"), false)}, 5, syncPrefix)
 	if len(got) != 0 {
 		t.Errorf("unimported = %+v, want none", got)
 	}

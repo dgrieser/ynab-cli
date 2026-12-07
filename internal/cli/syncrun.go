@@ -33,9 +33,11 @@ type syncRun struct {
 	cfg      syncSettings
 	override func(*syncSettings)
 	// o is the settings of the account being synced, m its rules.
-	o       syncSettings
-	m       matchRules
-	f       fetched
+	o syncSettings
+	m matchRules
+	f fetched
+	// prefix starts the import ids of the bookings.
+	prefix  string
 	from    string
 	dry     bool
 	changes []change
@@ -101,8 +103,10 @@ func (r *syncRun) write(fn func() error) (bool, error) {
 	return err == nil, err
 }
 
-func (a *app) syncAccounts(f fetched, from string, cfg syncSettings, override func(*syncSettings)) error {
-	r := &syncRun{a: a, cfg: cfg, override: override, f: f, from: from, bookedNow: map[string]bool{}}
+// syncAccounts imports the bookings fetched with import ids that start with
+// prefix.
+func (a *app) syncAccounts(f fetched, prefix, from string, cfg syncSettings, override func(*syncSettings)) error {
+	r := &syncRun{a: a, cfg: cfg, override: override, f: f, prefix: prefix, from: from, bookedNow: map[string]bool{}}
 	accounts := append([]fetchedAccount(nil), f.Accounts...)
 	// Cards first: their payments are set before the current account books them.
 	sort.SliceStable(accounts, func(i, j int) bool { return accounts[i].Kind == "card" && accounts[j].Kind != "card" })
@@ -210,11 +214,11 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	if err := r.finishPending(acc); err != nil {
 		return nil, err
 	}
-	all := importTransactions(syncPrefix, acc.ID, [][]bankcsv.Booking{fa.Bookings}, r.from, o.Approved, r.payees)
+	all := importTransactions(r.prefix, acc.ID, [][]bankcsv.Booking{fa.Bookings}, r.from, o.Approved, r.payees)
 	// The bank name of each booking, by import id; payees.aliases give
 	// some of them the payee to import them to.
 	bankName := map[string]string{}
-	for i, id := range importIDs(syncPrefix, fa.Bookings) {
+	for i, id := range importIDs(r.prefix, fa.Bookings) {
 		bankName[id] = fa.Bookings[i].Payee
 	}
 	for i, tx := range all {
@@ -257,7 +261,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		}
 	}
-	pairs := pairImports(all, existing, o.MatchDays)
+	pairs := pairImports(all, existing, o.MatchDays, r.prefix)
 	var fresh []ynab.SaveTransaction
 	for n, i := range pairs {
 		if i < 0 {
@@ -267,7 +271,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	// Bookings the bank has not billed yet, by import id, and the
 	// transactions that hold those already in YNAB.
 	unbilled := map[string]bool{}
-	for i, id := range importIDs(syncPrefix, fa.Bookings) {
+	for i, id := range importIDs(r.prefix, fa.Bookings) {
 		if b := fa.Bookings[i].Billed; o.Cards.UnbilledToNext && b != nil && !*b {
 			unbilled[id] = true
 		}

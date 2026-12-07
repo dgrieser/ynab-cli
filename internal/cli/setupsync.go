@@ -1,0 +1,753 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"github.com/goccy/go-yaml"
+	"github.com/mittwald/cli-kit/secret"
+
+	"github.com/dgrieser/ynab-cli/internal/ynab"
+)
+
+// aqbankingDebRepo publishes packages of AqBanking for systems whose own is
+// too old.
+const aqbankingDebRepo = "dgrieser/aqbanking-deb"
+
+// aqbankingDebBuilds are the systems it builds for: codename and
+// architecture of Debian.
+var aqbankingDebBuilds = map[string]bool{"resolute/amd64": true, "bullseye/armhf": true}
+
+// Postbank, the bank sync was written for.
+const (
+	postbankCode   = "10010010"
+	postbankServer = "https://hbci.postbank.de/banking/hbci.do"
+)
+
+func (s *setup) stepSync(ctx context.Context) error {
+	s.section("3. Sync of bank accounts")
+	s.say("'ynab transactions sync' fetches the bookings of your bank accounts and")
+	s.say("credit cards over FinTS with AqBanking and imports them into YNAB.")
+	ok, err := s.q.Confirm("Set up the sync?", true)
+	if err != nil || !ok {
+		return err
+	}
+	path, err := syncConfigPath()
+	if err != nil {
+		return err
+	}
+	if path, err = filepath.Abs(path); err != nil {
+		return err
+	}
+	s.syncConfig = path
+	cfg, err := loadSyncSettings(path, false)
+	if err != nil {
+		return err
+	}
+	if cfg.Fetcher != fetcherAqbanking {
+		s.say("sync.yaml uses the fetcher %q; this sets it to aqbanking.", cfg.Fetcher)
+		cfg.Fetcher = fetcherAqbanking
+	}
+	q := newAqbanking(cfg.Aqbanking)
+	q.interactive = true
+
+	if ok, err := s.installAqbanking(ctx, q); err != nil || !ok {
+		return err
+	}
+	if ok, err := s.bankUser(ctx, q); err != nil || !ok {
+		return err
+	}
+	cards, err := s.mapAccounts(ctx, q, &cfg)
+	if err != nil {
+		return err
+	}
+	if err := s.matching(&cfg, cards); err != nil {
+		return err
+	}
+	if err := s.saveSync(path, cfg); err != nil {
+		return err
+	}
+	if err := s.tryDryRun(ctx); err != nil {
+		return err
+	}
+	return s.stepSystemd(ctx, path, &cfg)
+}
+
+// installAqbanking makes sure aqbanking-cli is there and new enough; false
+// where the user gave up.
+func (s *setup) installAqbanking(ctx context.Context, q *aqbanking) (bool, error) {
+	s.section("3a. AqBanking")
+	for {
+		v, version, err := q.version(ctx)
+		switch {
+		case err == nil && versionAtLeast(v, aqbankingMinVersion):
+			s.say("AqBanking %s is installed.", version)
+			return true, nil
+		case err == nil:
+			s.say("AqBanking %s is installed, but BestSign and other approvals in the banking app", version)
+			s.say("need %d.%d.%d or later.", aqbankingMinVersion[0], aqbankingMinVersion[1], aqbankingMinVersion[2])
+		default:
+			s.say("AqBanking is not installed (%v).", err)
+		}
+		s.installGuide(ctx)
+		i, err := s.q.Choose("Install it in another terminal, then:", []string{"check again", "skip the sync setup"}, 0)
+		if err != nil {
+			return false, err
+		}
+		if i == 1 {
+			return false, nil
+		}
+	}
+}
+
+// installGuide prints how to install AqBanking on this system.
+func (s *setup) installGuide(ctx context.Context) {
+	osr := readOSRelease()
+	arch := debianArch(ctx)
+	codename := osr["VERSION_CODENAME"]
+	if aqbankingDebBuilds[codename+"/"+arch] {
+		file := fmt.Sprintf("aqbanking-local-%s-%s.deb", codename, arch)
+		base := "https://github.com/" + aqbankingDebRepo + "/releases/latest/download/"
+		s.say("There is a package for %s on %s. Install it with:", osr["PRETTY_NAME"], arch)
+		s.say("")
+		s.say("  cd \"$(mktemp -d)\"")
+		s.say("  curl -fLO %s%s -fLO %sSHA256SUMS", base, file, base)
+		s.say("  sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./%s", file)
+		s.say("")
+		s.say("It installs AqBanking to /usr/local and conflicts with the package aqbanking-tools.")
+		return
+	}
+	if candidate := aptCandidate(ctx, "aqbanking-tools"); candidate != "" {
+		if v, _, err := parseAqVersion([]byte("AqBanking: " + candidate)); err == nil && versionAtLeast(v, aqbankingMinVersion) {
+			s.say("Your distribution has AqBanking %s. Install it with:", candidate)
+			s.say("")
+			s.say("  sudo apt install aqbanking-tools")
+			return
+		}
+		s.say("Your distribution has only AqBanking %s.", candidate)
+	}
+	image := osr["ID"] + ":" + osr["VERSION_ID"]
+	if osr["ID"] == "debian" || osr["ID"] == "raspbian" {
+		image = "debian:" + codename
+	}
+	s.say("Build a package for it with the script of https://github.com/%s:", aqbankingDebRepo)
+	s.say("")
+	s.say("  git clone https://github.com/%s && cd aqbanking-deb", aqbankingDebRepo)
+	s.say("  docker run --rm -v \"$PWD/build.sh:/build.sh:ro\" -v \"$PWD/out:/out\" %s sh /build.sh", image)
+	s.say("  sudo apt install ./out/aqbanking-local-*.deb")
+	s.say("")
+	s.say("Or build AqBanking from the sources at https://www.aquamaniac.de/rdm/projects/aqbanking/files.")
+}
+
+// readOSRelease reads /etc/os-release.
+func readOSRelease() map[string]string {
+	out := map[string]string{}
+	data, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return out
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), "=")
+		if ok {
+			out[k] = strings.Trim(v, `"'`)
+		}
+	}
+	return out
+}
+
+// debianArch is the architecture of the system as Debian names it.
+func debianArch(ctx context.Context) string {
+	if out, err := exec.CommandContext(ctx, "dpkg", "--print-architecture").Output(); err == nil {
+		return strings.TrimSpace(string(out))
+	}
+	if runtime.GOARCH == "arm" {
+		return "armhf"
+	}
+	return runtime.GOARCH
+}
+
+var aptCandidateLine = regexp.MustCompile(`(?m)^\s*\S+:\s*(\d+\.\d+\.\d+)`)
+
+// aptCandidate is the version apt would install of a package, "" for none.
+func aptCandidate(ctx context.Context, pkg string) string {
+	cmd := exec.CommandContext(ctx, "apt-cache", "policy", pkg)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "Candidate:") {
+			if m := aptCandidateLine.FindStringSubmatch(line); m != nil {
+				return m[1]
+			}
+		}
+	}
+	return ""
+}
+
+// aqUser is a user of AqBanking: the login at a bank.
+type aqUser struct {
+	BankCode, UserID, CustomerID, UniqueID string
+}
+
+var aqUserLine = regexp.MustCompile(`User \d+: Bank: \S*?/(\S+) User Id: (\S+) Customer Id: (\S*) Unique Id: (\d+)`)
+
+func parseAqUsers(out []byte) []aqUser {
+	var users []aqUser
+	for _, m := range aqUserLine.FindAllSubmatch(out, -1) {
+		users = append(users, aqUser{BankCode: string(m[1]), UserID: string(m[2]), CustomerID: string(m[3]),
+			UniqueID: string(m[4])})
+	}
+	return users
+}
+
+// tanMethod is a TAN method the bank offers a user.
+type tanMethod struct {
+	ID, Name            string
+	Available, Selected bool
+}
+
+var tanMethodLine = regexp.MustCompile(`^-\s+(\d+)\s+\([^)]*\):\s*(.*?)\s*(\[(available and selected|available|not available)\])?\s*$`)
+
+func parseTanMethods(out []byte) []tanMethod {
+	var methods []tanMethod
+	for _, line := range strings.Split(string(out), "\n") {
+		m := tanMethodLine.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		methods = append(methods, tanMethod{ID: m[1], Name: m[2], Available: strings.HasPrefix(m[4], "available"),
+			Selected: m[4] == "available and selected"})
+	}
+	return methods
+}
+
+// tool is aqhbci-tool4: the one of the settings, or the one next to
+// aqbanking-cli.
+func (s *setup) tool(q *aqbanking) string {
+	if s.hbciTool != "" {
+		return s.hbciTool
+	}
+	return q.hbciTool()
+}
+
+// toolArgs puts the configuration folder of the settings in front of args.
+func toolArgs(q *aqbanking, args ...string) []string {
+	if q.s.ConfigDir != "" {
+		return append([]string{"--cfgdir=" + expandHome(q.s.ConfigDir)}, args...)
+	}
+	return args
+}
+
+func (s *setup) toolOutput(ctx context.Context, q *aqbanking, args ...string) ([]byte, error) {
+	out, _, err := s.toolRun(ctx, q, args...)
+	return out, err
+}
+
+// toolRun runs aqhbci-tool4 and returns what it printed and wrote to stderr.
+func (s *setup) toolRun(ctx context.Context, q *aqbanking, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, s.tool(q), toolArgs(q, args...)...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANGUAGE=")
+	var errs bytes.Buffer
+	cmd.Stderr = &errs
+	out, err := cmd.Output()
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return out, errs.Bytes(), fmt.Errorf("%s not found: it comes with AqBanking", s.tool(q))
+		}
+		if msg := lastErrorLine(errs.Bytes()); msg != "" {
+			return out, errs.Bytes(), fmt.Errorf("%s %s: %w: %s", s.tool(q), args[0], err, msg)
+		}
+		return out, errs.Bytes(), fmt.Errorf("%s %s: %w", s.tool(q), args[0], err)
+	}
+	return out, errs.Bytes(), nil
+}
+
+// users lists the logins of AqBanking.
+func (s *setup) users(ctx context.Context, q *aqbanking) ([]aqUser, error) {
+	if s.hbciTool == "" {
+		return q.users(ctx)
+	}
+	out, errs, err := s.toolRun(ctx, q, "listusers")
+	if err != nil {
+		if bytes.Contains(errs, []byte("No users found")) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseAqUsers(out), nil
+}
+
+// toolStep shows a step of aqhbci-tool4 and runs it on the terminal when
+// the user agrees; false where it was skipped.
+func (s *setup) toolStep(ctx context.Context, q *aqbanking, what string, args ...string) (bool, error) {
+	full := toolArgs(q, args...)
+	s.say("\n%s:\n  %s", what, showCommand(s.tool(q), full...))
+	for {
+		ok, err := s.q.Confirm("Run it now?", true)
+		if err != nil || !ok {
+			return false, err
+		}
+		err = runAttached(ctx, s.tool(q), full...)
+		if err == nil {
+			return true, nil
+		}
+		s.say("It failed: %v", err)
+		i, err := s.q.Choose("What now?", []string{"try again", "skip this step", "stop the setup"}, 0)
+		if err != nil {
+			return false, err
+		}
+		switch i {
+		case 1:
+			return false, nil
+		case 2:
+			return false, errSetupCancelled
+		}
+	}
+}
+
+// bankUser sets up the login at the bank; false where the user gave up.
+func (s *setup) bankUser(ctx context.Context, q *aqbanking) (bool, error) {
+	s.section("3b. Bank login")
+	users, err := s.users(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	var u *aqUser
+	if len(users) > 0 {
+		options := []string{}
+		for _, u := range users {
+			options = append(options, fmt.Sprintf("%s at bank %s", u.UserID, u.BankCode))
+		}
+		options = append(options, "add another login")
+		i, err := s.q.Choose("AqBanking knows these logins. Which one holds your accounts?", options, 0)
+		if err != nil {
+			return false, err
+		}
+		if i < len(users) {
+			u = &users[i]
+			s.login = u
+			refresh, err := s.q.Confirm("Fetch the TAN methods and the account list from the bank again?", false)
+			if err != nil {
+				return false, err
+			}
+			if !refresh {
+				return true, nil
+			}
+		}
+	}
+	if u == nil {
+		if u, err = s.addBankUser(ctx, q); err != nil || u == nil {
+			return false, err
+		}
+		s.login = u
+		if _, err := s.toolStep(ctx, q, "Get a system id from the bank. aqhbci-tool4 asks for your PIN,\n"+
+			"and the bank may want an approval in the banking app", "getsysid", "--user="+u.UniqueID); err != nil {
+			return false, err
+		}
+	}
+	if err := s.tanMethod(ctx, q, u); err != nil {
+		return false, err
+	}
+	if _, err := s.toolStep(ctx, q, "Fetch the list of your accounts", "getaccounts", "--user="+u.UniqueID); err != nil {
+		return false, err
+	}
+	if _, err := s.toolStep(ctx, q, "Fetch the IBANs of your accounts", "getaccsepa", "--user="+u.UniqueID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// addBankUser adds a login to AqBanking.
+func (s *setup) addBankUser(ctx context.Context, q *aqbanking) (*aqUser, error) {
+	s.say("Your bank's FinTS access: Postbank's is filled in.")
+	code, err := s.q.Ask("Bank code (BLZ)", postbankCode)
+	if err != nil {
+		return nil, err
+	}
+	server := ""
+	if code == postbankCode {
+		server = postbankServer
+	}
+	if server, err = s.q.Ask("FinTS server URL", server); err != nil {
+		return nil, err
+	}
+	hint := "Login name"
+	if code == postbankCode {
+		hint = "Postbank ID (the name you log in to online banking with)"
+	}
+	var user string
+	for user == "" {
+		if user, err = s.q.Ask(hint, ""); err != nil {
+			return nil, err
+		}
+	}
+	customer, err := s.q.Ask("Customer id (Kundennummer)", user)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := s.toolStep(ctx, q, "Add the login to AqBanking", "adduser", "--tokentype=pintan",
+		"--bank="+code, "--user="+user, "--customer="+customer, "--server="+server,
+		"--username="+user, "--hbciversion=300")
+	if err != nil || !ok {
+		return nil, err
+	}
+	users, err := s.users(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, u := range users {
+		if u.UserID == user && u.BankCode == code {
+			return &u, nil
+		}
+	}
+	return nil, fmt.Errorf("aqhbci-tool4 does not list the login %s", user)
+}
+
+// tanMethod selects the TAN method, such as BestSign.
+func (s *setup) tanMethod(ctx context.Context, q *aqbanking, u *aqUser) error {
+	out, err := s.toolOutput(ctx, q, "listitanmodes", "--user="+u.UniqueID)
+	if err != nil {
+		s.say("No TAN methods: %v", err)
+		return nil
+	}
+	var methods []tanMethod
+	for _, m := range parseTanMethods(out) {
+		if m.Available {
+			methods = append(methods, m)
+		}
+	}
+	if len(methods) == 0 {
+		s.say("The bank named no TAN methods yet; aqhbci-tool4 getsysid fetches them.")
+		return nil
+	}
+	options, initial := []string{}, -1
+	for i, m := range methods {
+		label := m.ID + ": " + m.Name
+		if m.Selected {
+			label += " (selected)"
+			initial = i
+		}
+		if initial < 0 && regexp.MustCompile(`(?i)bestsign|decoupled|push|app`).MatchString(m.Name) {
+			initial = i
+		}
+		options = append(options, label)
+	}
+	initial = max(initial, 0)
+	i, err := s.q.Choose("Which TAN method? (Postbank: BestSign)", options, initial)
+	if err != nil {
+		return err
+	}
+	if methods[i].Selected {
+		return nil
+	}
+	_, err = s.toolStep(ctx, q, "Select "+methods[i].Name, "setitanmode", "--user="+u.UniqueID, "--method="+methods[i].ID)
+	return err
+}
+
+// mapAccounts asks which YNAB account each bank account goes to; it returns
+// whether a credit card is among those mapped.
+func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings) (bool, error) {
+	s.section("3c. Accounts")
+	accs, err := q.accounts(ctx)
+	if err != nil {
+		return false, err
+	}
+	if len(accs) == 0 {
+		s.say("AqBanking has no accounts yet: run the steps of 3b again with 'ynab setup'.")
+		return false, nil
+	}
+	ynabAccs, err := s.a.accounts()
+	if err != nil {
+		return false, err
+	}
+	var open []ynab.Account
+	for _, a := range ynabAccs {
+		if !a.Closed && !a.Deleted {
+			open = append(open, a)
+		}
+	}
+	if cfg.Aqbanking.Accounts == nil {
+		cfg.Aqbanking.Accounts = map[string]string{}
+	}
+	cards := false
+	for _, acc := range accs {
+		label := acc.ID()
+		if acc.Name != "" {
+			label += " (" + acc.Name + ")"
+		}
+		options := make([]string, 0, len(open)+1)
+		initial := len(open)
+		current := cfg.Aqbanking.ynabAccount(acc)
+		for i, a := range open {
+			options = append(options, a.Name)
+			if strings.EqualFold(a.Name, current) {
+				initial = i
+			}
+		}
+		options = append(options, "none: do not sync it")
+		i, err := s.q.Choose(fmt.Sprintf("Bank account %s, a %s account: which YNAB account do its bookings go to?",
+			label, acc.Kind()), options, initial)
+		if err != nil {
+			return false, err
+		}
+		for key := range cfg.Aqbanking.Accounts {
+			if aqAccountMatches(acc, key) {
+				delete(cfg.Aqbanking.Accounts, key)
+			}
+		}
+		if i == len(open) {
+			continue
+		}
+		a := open[i]
+		cfg.Aqbanking.Accounts[acc.ID()] = a.Name
+		if acc.Kind() == "card" {
+			cards = true
+		}
+		if a.DirectImportLinked {
+			s.say("YNAB links %s to the bank. Unlink it in YNAB (account settings, Unlink),", a.Name)
+			s.say("or both import its bookings.")
+		}
+	}
+	return cards, nil
+}
+
+// matching asks how bookings are matched to what is planned.
+func (s *setup) matching(cfg *syncSettings, cards bool) error {
+	s.section("3d. Matching")
+	s.say("Enter keeps the value in brackets. 'ynab transactions sync --help' explains all settings.")
+	var err error
+	if cfg.Approved, err = s.q.Confirm("Approve imported bookings right away (else they wait for review)?", cfg.Approved); err != nil {
+		return err
+	}
+	if cfg.MatchDays, err = s.askInt("How many days may a booking and the planned transaction it stands for be apart?", cfg.MatchDays, 0); err != nil {
+		return err
+	}
+	if cfg.Planned.Adjust, err = s.q.Confirm("Let planned transactions take the amount and date the bank booked?", cfg.Planned.Adjust); err != nil {
+		return err
+	}
+	if cfg.Planned.Adjust {
+		if cfg.Planned.Tolerance, err = s.askInt("By how many percent may the booked amount differ from the planned one?", cfg.Planned.Tolerance, 0); err != nil {
+			return err
+		}
+	}
+	key, err := s.q.Ask(`Memo key that picks out the booking of a planned transaction, as in "match: Aral|Shell" ("-" for none)`, orDash(cfg.Memo.Key))
+	if err != nil {
+		return err
+	}
+	if cfg.Memo.Key = key; key == "-" {
+		cfg.Memo.Key = ""
+	}
+	if cfg.Memo.Key != "" {
+		if cfg.Memo.Tolerance, err = s.askInt("By how many percent may the amount differ for a booking picked out so?", cfg.Memo.Tolerance, 0); err != nil {
+			return err
+		}
+	}
+	if cfg.Estimates.Enabled, err = s.q.Confirm("Use estimates: outflows marked as such, used up by the bookings that come?", cfg.Estimates.Enabled); err != nil {
+		return err
+	}
+	if cfg.Estimates.Enabled {
+		colors := []string{"red", "orange", "yellow", "green", "blue", "purple", "none: only memo words"}
+		initial := len(colors) - 1
+		for i, c := range colors {
+			if c == cfg.Estimates.Flag {
+				initial = i
+			}
+		}
+		i, err := s.q.Choose("Which flag marks an estimate? (Memo words such as \"Schätzung\" mark one too.)", colors, initial)
+		if err != nil {
+			return err
+		}
+		cfg.Estimates.Flag = colors[i]
+		if i == len(colors)-1 {
+			cfg.Estimates.Flag = ""
+		}
+	}
+	if cards {
+		if cfg.Cards.StatementDay, err = s.askInt("On which day of the month do the card statements close (where the bank does not say)?", cfg.Cards.StatementDay, 1); err != nil {
+			return err
+		}
+		if cfg.Cards.PaymentDays, err = s.askInt("How many days after a statement is its payment planned at most?", cfg.Cards.PaymentDays, 1); err != nil {
+			return err
+		}
+	}
+	return cfg.check()
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func (s *setup) askInt(prompt string, def, min int) (int, error) {
+	for {
+		v, err := s.q.Ask(prompt, strconv.Itoa(def))
+		if err != nil {
+			return 0, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err == nil && n >= min {
+			return n, nil
+		}
+		s.say("Give a whole number of at least %d.", min)
+	}
+}
+
+// saveSync writes the settings that differ from the defaults to sync.yaml.
+func (s *setup) saveSync(path string, cfg syncSettings) error {
+	data, err := syncSettingsYAML(cfg)
+	if err != nil {
+		return err
+	}
+	if old, err := os.ReadFile(path); err == nil && !bytes.Equal(old, data) && !s.backedUp {
+		if err := writeFileAtomic(path+".bak", old, 0o600); err != nil {
+			return err
+		}
+		s.backedUp = true
+		s.say("The old %s is kept as %s.bak.", filepath.Base(path), filepath.Base(path))
+	}
+	if err := writeFileAtomic(path, data, 0o600); err != nil {
+		return err
+	}
+	s.say("Settings stored in %s.", path)
+	return nil
+}
+
+const syncYAMLHeader = `# Settings of 'ynab transactions sync', as far as they differ from the
+# defaults. 'ynab transactions sync --show-config' prints all of them, and
+# 'ynab transactions sync --help' tells what they do.
+`
+
+// syncSettingsYAML is the YAML of the settings that differ from the
+// defaults, in the order of the settings.
+func syncSettingsYAML(cfg syncSettings) ([]byte, error) {
+	toSlice := func(v any) (yaml.MapSlice, error) {
+		data, err := yaml.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var ms yaml.MapSlice
+		err = yaml.UnmarshalWithOptions(data, &ms, yaml.UseOrderedMap())
+		return ms, err
+	}
+	cur, err := toSlice(cfg)
+	if err != nil {
+		return nil, err
+	}
+	def, err := toSlice(defaultSyncSettings())
+	if err != nil {
+		return nil, err
+	}
+	diff, _ := diffYAML(cur, def)
+	out := []byte(syncYAMLHeader)
+	if ms, ok := diff.(yaml.MapSlice); ok && len(ms) > 0 {
+		data, err := yaml.Marshal(ms)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, data...)
+	}
+	return out, nil
+}
+
+// diffYAML returns what of cur differs from def, and whether anything does.
+func diffYAML(cur, def any) (any, bool) {
+	cm, ok := cur.(yaml.MapSlice)
+	if !ok {
+		if fmt.Sprint(cur) == fmt.Sprint(def) {
+			return nil, false
+		}
+		return cur, true
+	}
+	dm, _ := def.(yaml.MapSlice)
+	var out yaml.MapSlice
+	for _, item := range cm {
+		var dv any
+		for _, d := range dm {
+			if fmt.Sprint(d.Key) == fmt.Sprint(item.Key) {
+				dv = d.Value
+			}
+		}
+		if v, changed := diffYAML(item.Value, dv); changed {
+			if _, isMap := item.Value.(yaml.MapSlice); isMap {
+				// a map whose keys are data, not settings, is kept whole
+				if k := fmt.Sprint(item.Key); k == "accounts" || k == "aliases" {
+					v = item.Value
+				}
+			}
+			out = append(out, yaml.MapItem{Key: item.Key, Value: v})
+		}
+	}
+	return out, len(out) > 0
+}
+
+// tryDryRun offers a dry run of the sync.
+func (s *setup) tryDryRun(ctx context.Context) error {
+	s.section("3e. Try it")
+	s.say("A dry run fetches the bookings and shows what sync would import and change,")
+	s.say("without changing anything. AqBanking asks for your PIN.")
+	ok, err := s.q.Confirm("Do a dry run now?", true)
+	if err != nil || !ok {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	env := os.Environ()
+	if s.tokenSource != secret.SourceEnv {
+		// a token in the environment goes over the one setup took
+		env = withoutEnv(env, envToken)
+	}
+	if err := runAttachedEnv(ctx, env, exe, s.syncArgs(s.givenTokenFile(), "--dry-run")...); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			return err
+		}
+		s.say("The dry run failed; fix what it says, then run 'ynab transactions sync --dry-run'.")
+	}
+	return nil
+}
+
+// syncArgs are the arguments of ynab for a sync of the plan chosen with the
+// settings set up.
+func (s *setup) syncArgs(tokenFile string, extra ...string) []string {
+	var args []string
+	if s.plan != "" {
+		args = append(args, "--plan="+s.plan)
+	}
+	if tokenFile != "" {
+		args = append(args, "--token-file="+tokenFile)
+	}
+	args = append(args, "transactions", "sync")
+	if s.syncConfig != "" {
+		args = append(args, "--config="+s.syncConfig)
+	}
+	return append(args, extra...)
+}
+
+// givenTokenFile is the file --token-file named, where the token came from
+// it; "" otherwise.
+func (s *setup) givenTokenFile() string {
+	if s.tokenSource != secret.SourceFile || s.a.tokenFile == "" || s.a.tokenFile == "-" {
+		return ""
+	}
+	if abs, err := filepath.Abs(s.a.tokenFile); err == nil {
+		return abs
+	}
+	return s.a.tokenFile
+}

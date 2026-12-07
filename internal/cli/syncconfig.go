@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -17,8 +18,12 @@ import (
 // built-in defaults, then the configuration file, then, for one account, its
 // section under accounts, and last the flags given.
 type syncSettings struct {
-	// Fetcher is the ynab-fints program to run.
+	// Fetcher fetches the bookings: "aqbanking" runs aqbanking-cli as the
+	// section aqbanking says; anything else is a program that prints what
+	// 'ynab-fints fetch' prints, such as ynab-fints.
 	Fetcher string `yaml:"fetcher"`
+	// Aqbanking tells how to run AqBanking and where its accounts go.
+	Aqbanking aqbankingSettings `yaml:"aqbanking"`
 	// Approved approves the bookings instead of leaving them for review.
 	Approved bool `yaml:"approved"`
 	// MatchDays is how many days apart a booking and a transaction in YNAB
@@ -39,7 +44,7 @@ type syncSettings struct {
 	Cards     cardSettings     `yaml:"cards"`
 
 	// Accounts holds settings of single accounts, by the name of the YNAB
-	// account: any of the settings above but fetcher.
+	// account: any of the settings above but fetcher and aqbanking.
 	Accounts map[string]any `yaml:"accounts,omitempty"`
 }
 
@@ -125,7 +130,8 @@ type cardSettings struct {
 
 func defaultSyncSettings() syncSettings {
 	return syncSettings{
-		Fetcher:       "ynab-fints",
+		Fetcher:       fetcherAqbanking,
+		Aqbanking:     aqbankingSettings{Command: "aqbanking-cli", Accounts: map[string]string{}},
 		MatchDays:     5,
 		LookBackDays:  45,
 		YNABMatchDays: 10,
@@ -145,15 +151,11 @@ func syncConfigPath() (string, error) {
 	if p := os.Getenv("YNAB_SYNC_CONFIG"); p != "" {
 		return p, nil
 	}
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(home, ".config")
+	dir, err := configDir()
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(dir, appName, "sync.yaml"), nil
+	return filepath.Join(dir, "sync.yaml"), nil
 }
 
 // loadSyncSettings reads the configuration file over the defaults. A file
@@ -211,8 +213,8 @@ func (s syncSettings) forAccount(names ...string) (syncSettings, error) {
 	if err := yaml.UnmarshalWithOptions(data, &out, yaml.Strict()); err != nil {
 		return s, fmt.Errorf("accounts: %s: %w", names[0], err)
 	}
-	if out.Fetcher != s.Fetcher || len(out.Accounts) != len(s.Accounts) {
-		return s, fmt.Errorf("accounts: %s: fetcher and accounts are settings of all accounts", names[0])
+	if out.Fetcher != s.Fetcher || len(out.Accounts) != len(s.Accounts) || !reflect.DeepEqual(out.Aqbanking, s.Aqbanking) {
+		return s, fmt.Errorf("accounts: %s: fetcher, aqbanking and accounts are settings of all accounts", names[0])
 	}
 	if err := out.check(); err != nil {
 		return s, fmt.Errorf("accounts: %s: %w", names[0], err)
@@ -224,6 +226,9 @@ func (s syncSettings) check() error {
 	var errs []error
 	if s.Fetcher == "" {
 		errs = append(errs, errors.New("fetcher must not be empty"))
+	}
+	if s.Fetcher == fetcherAqbanking && s.Aqbanking.Command == "" {
+		errs = append(errs, errors.New("aqbanking.command must not be empty"))
 	}
 	for name, v := range map[string]int{"match_days": s.MatchDays, "look_back_days": s.LookBackDays,
 		"ynab_match_days": s.YNABMatchDays, "planned.tolerance": s.Planned.Tolerance,

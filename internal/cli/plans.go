@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/mittwald/cli-kit/notice"
 	"github.com/spf13/cobra"
+
+	"github.com/dgrieser/ynab-cli/internal/ynab"
 )
 
 func (a *app) userCommand() *cobra.Command {
@@ -34,7 +37,70 @@ func (a *app) plansCommand() *cobra.Command {
 		Aliases: []string{"plan", "budgets", "budget"},
 		Short:   "List and show plans (budgets)",
 	}
-	cmd.AddCommand(a.plansListCommand(), a.plansGetCommand(), a.plansSettingsCommand())
+	cmd.AddCommand(a.plansListCommand(), a.plansGetCommand(), a.plansSettingsCommand(), a.plansUseCommand())
+	return cmd
+}
+
+func (a *app) plansUseCommand() *cobra.Command {
+	var clear bool
+	cmd := &cobra.Command{
+		Use:   "use [PLAN]",
+		Short: "Set the plan to use where --plan and YNAB_PLAN name none",
+		Long: `Set the default plan: the plan commands use where neither --plan nor the
+environment variable YNAB_PLAN names one. Without PLAN, show it; with
+--clear, go back to the plan you used last. It is kept in config.yaml in the
+configuration directory (~/.config/ynab-cli).`,
+		Example:           "  ynab plans use Neuanfang\n  ynab plans use --clear",
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: completeFirstArg(a.completePlans),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadAppConfig()
+			if err != nil {
+				return err
+			}
+			switch {
+			case clear && len(args) > 0:
+				return fmt.Errorf("give PLAN or --clear, not both")
+			case clear:
+				cfg.Plan, cfg.PlanName = "", ""
+			case len(args) == 0:
+				if cfg.Plan == "" {
+					notice.Infof("No default plan: commands use the plan you used last")
+					return nil
+				}
+				notice.Infof("Default plan: %s (%s)", cfg.PlanName, cfg.Plan)
+				return nil
+			default:
+				id, err := a.findPlan(args[0])
+				if err != nil {
+					return err
+				}
+				if id == ynab.LastUsedPlan || id == "default" {
+					cfg.Plan, cfg.PlanName = "", ""
+					break
+				}
+				cfg.Plan, cfg.PlanName = id, id
+				if plans, err := a.plans(); err == nil {
+					for _, p := range plans {
+						if p.ID == id {
+							cfg.PlanName = p.Name
+						}
+					}
+				}
+			}
+			path, err := saveAppConfig(cfg)
+			if err != nil {
+				return err
+			}
+			if cfg.Plan == "" {
+				notice.Successf("Default plan removed from %s", path)
+			} else {
+				notice.Successf("Default plan %s stored in %s", cfg.PlanName, path)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&clear, "clear", false, "remove the default plan: use the plan used last")
 	return cmd
 }
 

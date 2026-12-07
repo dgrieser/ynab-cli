@@ -94,8 +94,8 @@ func TestCardPayee(t *testing.T) {
 		"APPLE.COM/BILL, UNKNOWN CORK, IRL, IRL":       "APPLE.COM/BILL",
 		"*ONLY, X":                                     "ONLY",
 	} {
-		if got := cardPayee(in); got != want {
-			t.Errorf("cardPayee(%q) = %q, want %q", in, got, want)
+		if got := CardPayee(in); got != want {
+			t.Errorf("CardPayee(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

@@ -19,8 +19,12 @@ import (
 // maxPayeeName and maxMemo are the longest payee name and memo the API takes.
 const maxPayeeName, maxMemo = 200, 500
 
-// csvPrefix starts the import ids of import-csv, syncPrefix those of sync.
-const csvPrefix, syncPrefix = "CSV", "FTS"
+// csvPrefix starts the import ids of import-csv, syncPrefix those of sync
+// with ynab-fints or bookings read with --input, aqbankingPrefix those of sync
+// with AqBanking. The fetchers write the bank's texts differently, so the
+// ids of one do not find the bookings of another: those pair by amount and
+// date, as the bookings of the bank link do.
+const csvPrefix, syncPrefix, aqbankingPrefix = "CSV", "FTS", "AQB"
 
 // formatAuto lets the header row of an export tell its format.
 const formatAuto = "auto"

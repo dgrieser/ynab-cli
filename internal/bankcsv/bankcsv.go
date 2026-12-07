@@ -141,7 +141,7 @@ func (l layout) read(header []string, rows [][]string) ([]Booking, error) {
 		}
 		b := Booking{Date: d.Format(time.DateOnly), Amount: milli}
 		if l.format == PostbankCard {
-			b.Payee = cardPayee(row[payee])
+			b.Payee = CardPayee(row[payee])
 			b.Memo = clean(row[memo])
 			if foreign >= 0 && foreignAmount >= 0 && foreign < len(row) && foreignAmount < len(row) {
 				if cur := strings.TrimSpace(row[foreign]); cur != "" && cur != "EUR" {
@@ -166,12 +166,12 @@ func parseGermanAmount(s string) (int64, error) {
 	return ynab.ParseAmount(strings.ReplaceAll(s, ",", "."))
 }
 
-// cardPayee takes the merchant from the text of a card booking, such as
+// CardPayee takes the merchant from the text of a card booking, such as
 // "PAYPAL *PICNIC GMBH PI, 40476 Düsseldorf, 00, DEU" or
 // "AMAZON* MV9PO66E5, 1855 LUXEMBOURG, DUB, LUX": the part before the
 // first comma, without a payment service in front or an order number
 // behind the asterisk.
-func cardPayee(text string) string {
+func CardPayee(text string) string {
 	name, _, _ := strings.Cut(text, ",")
 	name = clean(name)
 	if len(name) > 4 && strings.EqualFold(name[:4], "WWW.") {
@@ -202,7 +202,10 @@ func Truncate(s string, n int) string {
 	return strings.TrimSpace(s)
 }
 
-func clean(s string) string { return strings.Join(strings.Fields(s), " ") }
+func clean(s string) string { return Clean(s) }
+
+// Clean joins the words of s with single spaces.
+func Clean(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func startsWithDigit(s string) bool {
 	s = strings.TrimSpace(s)

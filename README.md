@@ -26,9 +26,14 @@ It needs Go 1.27 or newer.
 
 ## Set up
 
-Create a personal access token at <https://app.ynab.com/settings/developer>.
-Then either store it in the keyring (a file only you can read where there is
-no keyring):
+`ynab setup` walks through all of it: it asks for the access token, checks it
+and stores it, asks for the plan to use by default, and sets up the sync of
+bank accounts (below) if you want it. Run it again to change an answer; it
+offers the current ones.
+
+By hand: create a personal access token at
+<https://app.ynab.com/settings/developer>. Then either store it in the keyring
+(a file only you can read where there is no keyring):
 
 ```shell
 ynab auth login
@@ -43,8 +48,10 @@ export YNAB_TOKEN=...
 `--token-file FILE` reads it from a file, or from stdin with `-`.
 `ynab auth status` checks the token, `ynab auth logout` removes the stored one.
 
-Commands work on the plan you used last. Pick another with `--plan NAME`, or
-set `YNAB_PLAN`.
+Commands work on the plan `--plan NAME` or `YNAB_PLAN` names, else on the
+default plan set with `ynab plans use NAME` (kept in
+`~/.config/ynab-cli/config.yaml`), else on the plan you used last.
+`ynab plans use --clear` removes the default.
 
 ## Examples
 
@@ -115,15 +122,24 @@ bookings are cleared and left for review in YNAB unless `--approved`.
 
 ## Syncing with the bank over FinTS
 
-`transactions sync` fetches the bookings of Postbank current accounts and of
-the Postbank Mastercard over FinTS. It uses the helper `ynab-fints` in
-[`fints/`](fints/README.md), which is based on python-fints. Set it up once:
+`transactions sync` fetches the bookings of bank accounts and credit cards
+over FinTS with [AqBanking](https://www.aquamaniac.de/rdm/projects/aqbanking)
+and imports them. It was written for Postbank (current accounts and the
+Mastercard) and works with any bank AqBanking reaches. `ynab setup` sets it
+up:
 
-1. Register a FinTS product id. It is free and the bank requires it.
-2. Install the helper: `uv tool install ./fints`.
-3. Run `ynab-fints init`, then fill in the product id and your Postbank ID.
-4. Run `ynab-fints accounts` and map the accounts to YNAB accounts in its
-   configuration.
+1. It checks for AqBanking 6.5.6 or later, which waits for approvals in the
+   banking app (BestSign). Where it is missing, it shows how to install it:
+   [aqbanking-deb](https://github.com/dgrieser/aqbanking-deb) has packages
+   for Ubuntu 26.04 (amd64) and Raspberry Pi OS 11 (armhf), and builds them
+   for other systems.
+2. It adds your bank login to AqBanking with `aqhbci-tool4`, shows each
+   command first and runs it on your terminal: AqBanking asks for your PIN,
+   and the bank for an approval in the app. It selects the TAN method
+   (BestSign) and fetches your accounts.
+3. It asks which YNAB account each bank account goes to
+   (`aqbanking.accounts`), and how to match bookings (below).
+4. It offers a dry run, and a systemd timer that syncs on its own.
 
 Then:
 
@@ -132,8 +148,18 @@ ynab tx sync --dry-run
 ynab tx sync
 ```
 
-`ynab-fints` asks for the PIN, unless the keyring holds it, and for a
-BestSign approval when the bank wants one. `sync` leaves out bookings YNAB
+AqBanking asks for the PIN, and for a BestSign approval when the bank wants
+one. Without a terminal, as in the systemd service, it asks nothing: the PIN
+comes from `aqbanking.pin_file`, a file only you can read, and a run for which
+the bank wants an approval fails. Run `ynab tx sync` by hand then. See what
+the service did with `journalctl --user -u ynab-sync`.
+
+Another fetcher is any program that prints the bookings as `ynab-fints fetch`
+does: the helper `ynab-fints` in [`fints/`](fints/README.md), based on
+python-fints, needs a FinTS product id registered with the Deutsche
+Kreditwirtschaft. Set `fetcher: ynab-fints` to use it.
+
+`sync` leaves out bookings YNAB
 already holds: those an earlier sync imported, and those with a transaction
 from the bank link or `import-csv` with the same amount and a date at most
 `match_days` apart. It imports the rest the way `import-csv`
@@ -187,10 +213,16 @@ the file misspells is an error. The section `accounts` holds settings of
 single YNAB accounts, which go over the others. The flags `--approved`,
 `--match-days`, `--estimate-flag`, `--statement-day`, `--payment-days` and
 `--fetcher` go over both. `ynab tx sync --show-config` prints the settings in
-effect, with every key. The defaults:
+effect, with every key. `ynab setup` writes the settings that differ from the
+defaults, which are:
 
 ```yaml
-fetcher: ynab-fints     # the ynab-fints program to run
+fetcher: aqbanking      # or a program that prints what 'ynab-fints fetch' prints
+aqbanking:
+  command: aqbanking-cli
+  config_dir: ""        # the configuration folder of AqBanking; "" for ~/.aqbanking
+  pin_file: ""          # the PIN for runs without a terminal: PIN_<BLZ>_<user> = "..."
+  accounts: {}          # IBAN or card number: YNAB account
 approved: false         # approve the bookings instead of leaving them for review
 match_days: 5           # how far apart a booking and its transaction in YNAB may be
 look_back_days: 45      # how far before the first booking to read the planned transactions
@@ -228,6 +260,10 @@ accounts: {}
 For example:
 
 ```yaml
+aqbanking:
+  accounts:
+    DE12100100100123456789: Konto
+    5232XXXXXXXX9649: Mastercard
 payees:
   aliases:
     Kindergeld: ['familienkasse']
@@ -246,7 +282,7 @@ accounts:
 | Command | Operations |
 |---|---|
 | `user` | the user of the token |
-| `plans list \| get \| settings` | plans, a whole plan (or what changed since `--last-knowledge`), its formats |
+| `plans list \| get \| settings \| use` | plans, a whole plan (or what changed since `--last-knowledge`), its formats, the default plan |
 | `accounts list \| get \| create` | accounts |
 | `categories list \| get \| create \| update \| assign` | categories, also for one month (`--month`), the amount assigned in a month |
 | `category-groups list \| create \| update` | category groups |
@@ -254,10 +290,11 @@ accounts:
 | `money-movements list \| groups` | money moved between categories, also by month |
 | `transactions list \| get \| create \| update \| update-many \| approve \| delete` | transactions, listed for the plan or by account, category, payee or month |
 | `transactions import-csv` | bookings of a bank or credit card CSV export |
-| `transactions sync` | bookings of bank accounts and cards, fetched over FinTS with `ynab-fints` |
+| `transactions sync` | bookings of bank accounts and cards, fetched over FinTS with AqBanking |
 | `scheduled list \| get \| create \| update \| delete` | scheduled transactions |
 | `payees list \| get \| create \| update \| delete` | payees |
 | `payee-locations list \| get` | payee locations, of all payees or one |
+| `setup` | token, default plan and sync, step by step |
 | `auth login \| status \| logout` | the access token |
 
 `transactions import` calls the import endpoint, which YNAB deprecated: it

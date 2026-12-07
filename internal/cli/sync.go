@@ -57,11 +57,18 @@ func (a *app) transactionsSyncCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Fetch the bookings of bank accounts and cards over FinTS and import them",
-		Long: `Fetch the bookings of the bank accounts and credit cards of Postbank over
-FinTS, with the helper ynab-fints, and import them into the YNAB accounts
-its configuration maps them to. fints/README.md tells how to install and set
-up ynab-fints; it asks for the PIN and for an approval in the banking app
-where the bank wants one.
+		Long: `Fetch the bookings of bank accounts and credit cards over FinTS and import
+them into the YNAB accounts they are mapped to.
+
+The bookings come from AqBanking (fetcher: aqbanking, the default): it runs
+aqbanking-cli, which asks for the PIN and for an approval in the banking app
+where the bank wants one, and imports the accounts aqbanking.accounts maps by
+IBAN or card number. Without a terminal, as in the systemd service 'ynab
+setup' installs, it asks nothing: the PIN comes from aqbanking.pin_file, and
+a run the bank wants an approval for fails. 'ynab setup' installs and sets up
+AqBanking. Any other fetcher is a program that prints what 'ynab-fints fetch'
+prints, such as the helper ynab-fints (fints/README.md), whose configuration
+maps the accounts.
 
 A booking YNAB holds already is left out: one an earlier sync imported, or
 one with a transaction from the bank link or import-csv with the same amount
@@ -145,22 +152,36 @@ bookings.`,
 				}
 				from = d
 			}
-			var data []byte
+			var f fetched
 			var partial error
-			if input != "" {
-				data, err = os.ReadFile(input)
-			} else {
+			switch {
+			case input != "":
+				data, err := os.ReadFile(input)
+				if err != nil {
+					return err
+				}
+				if err := json.Unmarshal(data, &f); err != nil {
+					return fmt.Errorf("read the bookings: %w", err)
+				}
+			case cfg.Fetcher == fetcherAqbanking:
 				if from == "" {
 					from, _ = parseDate("30d")
 				}
-				data, partial, err = runFetcher(a.ctx, cfg.Fetcher, from)
-			}
-			if err != nil {
-				return err
-			}
-			var f fetched
-			if err := json.Unmarshal(data, &f); err != nil {
-				return fmt.Errorf("read the bookings: %w", err)
+				if f, err = newAqbanking(cfg.Aqbanking).fetch(a.ctx, from); err != nil {
+					return err
+				}
+			default:
+				if from == "" {
+					from, _ = parseDate("30d")
+				}
+				data, fetchPartial, err := runFetcher(a.ctx, cfg.Fetcher, from)
+				if err != nil {
+					return err
+				}
+				partial = fetchPartial
+				if err := json.Unmarshal(data, &f); err != nil {
+					return fmt.Errorf("read the bookings: %w", err)
+				}
 			}
 			if partial != nil {
 				if len(f.Accounts) == 0 {
@@ -175,16 +196,20 @@ bookings.`,
 			if f.Until == "" {
 				f.Until = time.Now().Format(time.DateOnly)
 			}
-			return a.syncAccounts(f, from, cfg, override)
+			prefix := syncPrefix
+			if input == "" && cfg.Fetcher == fetcherAqbanking {
+				prefix = aqbankingPrefix
+			}
+			return a.syncAccounts(f, prefix, from, cfg, override)
 		},
 	}
 	flags := cmd.Flags()
 	flags.StringVar(&since, "since", "", "only bookings on or after this date (default: 30 days ago, or the date the --input was fetched from)")
-	flags.StringVar(&input, "input", "", "read the bookings from this output of 'ynab-fints fetch' instead of running it")
+	flags.StringVar(&input, "input", "", "read the bookings from this output of 'ynab-fints fetch' instead of fetching them")
 	flags.StringVar(&config, "config", "", "read the settings from this file (default: sync.yaml in ~/.config/ynab-cli)")
 	flags.BoolVar(&showConfig, "show-config", false, "print the settings and exit")
 	d := defaultSyncSettings()
-	flags.StringVar(&flagged.Fetcher, "fetcher", d.Fetcher, "the ynab-fints program to run (fetcher)")
+	flags.StringVar(&flagged.Fetcher, "fetcher", d.Fetcher, `"aqbanking", or a program that prints what 'ynab-fints fetch' prints (fetcher)`)
 	flags.BoolVar(&flagged.Approved, "approved", d.Approved, "approve the bookings instead of leaving them for review (approved)")
 	flags.IntVar(&flagged.MatchDays, "match-days", d.MatchDays, "how many days apart a booking and a transaction in YNAB may be dated to count as one (match_days)")
 	flags.StringVar(&flagged.Estimates.Flag, "estimate-flag", d.Estimates.Flag, `the flag that marks an estimate; "" for the memo only (estimates.flag)`)
@@ -245,9 +270,9 @@ func runFetcher(ctx context.Context, fetcher, since string) (out []byte, partial
 // one imported otherwise (bank link, import-csv) with the same amount, dated
 // at most days apart. Each existing transaction stands for one transaction of
 // txs.
-func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int) []ynab.SaveTransaction {
+func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int, prefix string) []ynab.SaveTransaction {
 	var out []ynab.SaveTransaction
-	for n, i := range pairImports(txs, existing, days) {
+	for n, i := range pairImports(txs, existing, days, prefix) {
 		if i < 0 {
 			out = append(out, txs[n])
 		}
@@ -256,8 +281,9 @@ func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, d
 }
 
 // pairImports gives for each of txs the index of the transaction of
-// existing that holds it, as unimported tells, or -1.
-func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int) []int {
+// existing that holds it, as unimported tells, or -1. prefix starts the import
+// ids of txs.
+func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int, prefix string) []int {
 	pair := make([]int, len(txs))
 	for n := range pair {
 		pair[n] = -1
@@ -290,9 +316,10 @@ func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, 
 	sort.SliceStable(order, func(x, y int) bool { return *txs[order[x]].Date < *txs[order[y]].Date })
 	free := make([]int, 0, len(existing))
 	for i, e := range existing {
-		// An earlier sync gave each booking its own id: one not among txs
-		// is another booking, perhaps outside the dates fetched.
-		if !used[i] && !e.Deleted && e.ImportID != nil && !strings.HasPrefix(*e.ImportID, syncPrefix+":") {
+		// An earlier sync with the same fetcher gave each booking its own
+		// id: one not among txs is another booking, perhaps outside the
+		// dates fetched.
+		if !used[i] && !e.Deleted && e.ImportID != nil && !strings.HasPrefix(*e.ImportID, prefix+":") {
 			free = append(free, i)
 		}
 	}

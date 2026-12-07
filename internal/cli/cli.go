@@ -31,8 +31,11 @@ The access token comes from --token-file, the environment variable
 YNAB_TOKEN, or the keyring after 'ynab auth login'. Create a personal access
 token at https://app.ynab.com/settings/developer.
 
-The plan is --plan, the environment variable YNAB_PLAN, or else the plan you
-used last.`
+The plan is --plan, the environment variable YNAB_PLAN, the default plan set
+with 'ynab plans use' or 'ynab setup', or else the plan you used last.
+
+'ynab setup' walks through all of it: the token, the default plan, and the
+sync of bank accounts with AqBanking.`
 
 // Environment variables the command line reads.
 const (
@@ -78,6 +81,13 @@ func Root() *cobra.Command {
 	}
 	defaultPlan := os.Getenv(envPlan)
 	if defaultPlan == "" {
+		cfg, err := loadAppConfig()
+		if err != nil {
+			notice.Warnf("%v", err)
+		}
+		defaultPlan = cfg.Plan
+	}
+	if defaultPlan == "" {
 		defaultPlan = ynab.LastUsedPlan
 	}
 	flags := root.PersistentFlags()
@@ -113,6 +123,7 @@ func Root() *cobra.Command {
 		{"tx", a.scheduledCommand()},
 		{"tx", a.payeesCommand()},
 		{"tx", a.payeeLocationsCommand()},
+		{"setup", a.setupCommand()},
 		{"setup", a.authCommand()},
 		{"setup", cobrax.NewVersionCommand(buildinfo.Get())},
 	} {

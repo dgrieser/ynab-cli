@@ -5,6 +5,14 @@ Mastercard over FinTS (HBCI with PIN/TAN). `ynab transactions sync` runs it and
 imports what it prints into YNAB. Use it for accounts YNAB cannot link, such as
 the Postbank credit card.
 
+`ynab transactions sync` fetches with AqBanking by default, which needs no
+product registration of its own (see the README of ynab-cli). To use
+`ynab-fints` instead, set it as the fetcher in `~/.config/ynab-cli/sync.yaml`:
+
+```yaml
+fetcher: ynab-fints
+```
+
 It builds on [python-fints](https://github.com/raphaelm/python-fints):
 
 - Current accounts are fetched with HKKAZ (MT940) or HKCAZ (camt).
