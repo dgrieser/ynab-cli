@@ -17,10 +17,12 @@ It builds on [python-fints](https://github.com/raphaelm/python-fints):
 ## Before the first run: register a product id
 
 Banks only accept FinTS clients that are registered with Die Deutsche
-Kreditwirtschaft. Registering is free:
-<https://www.hbci-zka.de/register/prod_register.htm>. The registration id
-comes by email and goes into `product_id` in the configuration. Do not use the
-id of another program.
+Kreditwirtschaft. Registering is free: download the form from
+<https://www.fints.org/de/hersteller/produktregistrierung>, fill it in
+completely (product category "PC/MacOS-Software") and email it to
+registrierung@hbci-zka.de. The registration id comes by email, usually within
+10 to 15 working days, and goes into `product_id` in the configuration. Do not
+use the id of another program.
 
 ## Install
 

@@ -14,7 +14,8 @@ TEMPLATE = f"""\
 # ynab-fints configuration. See fints/README.md in the ynab-cli repository.
 
 # Product registration id of the FinTS client, from
-# https://www.hbci-zka.de/register/prod_register.htm (free; required by the bank).
+# https://www.fints.org/de/hersteller/produktregistrierung (free; required by
+# the bank): form by email to registrierung@hbci-zka.de.
 product_id = ""
 
 # Postbank: bank code and FinTS server.
