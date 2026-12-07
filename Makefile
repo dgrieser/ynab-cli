@@ -19,7 +19,7 @@ build: ## Build ./bin/ynab
 	go build -ldflags "$(LDFLAGS)" -o ./bin/$(APP) ./cmd/$(APP)
 
 install: build ## Install the binary to $(BINDIR)
-	install -d $(BINDIR)
+	test -d $(BINDIR) || install -d $(BINDIR)
 	install -m 0755 ./bin/$(APP) $(BINDIR)/$(APP)
 
 test: ## Run the tests
