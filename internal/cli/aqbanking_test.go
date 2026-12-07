@@ -35,10 +35,11 @@ func TestParseAqbanking(t *testing.T) {
 	}
 
 	txs, err := parseAqTransactions([]byte(
-		aqLine("TX", "7", "DE12100100100000000001", "1", "02.12.2026", "-12.50", "REWE\nMarkt", "REWE SAGT DANKE  1234", "Lastschrift") + "\n" +
-			aqLine("TX", "8", "", "5232XXXX9649", "03.12.2026", "-4.99", "", "PAYPAL *PICNIC GMBH PI, 40476 Duesseldorf, 00, DEU", "") + "\n" +
-			aqLine("TX", "7", "DE12100100100000000001", "1", "04.12.2026", "1500.00", "", "Gehalt Dezember", "Gutschrift") + "\n"))
-	if err != nil || len(txs) != 3 {
+		aqLine("TX", "7", "DE12100100100000000001", "1", "02.12.2026", "-12.50", "REWE\nMarkt", "REWE SAGT\nDANKE  1234", "Lastschrift", "") + "\n" +
+			aqLine("TX", "8", "", "5232XXXX9649", "03.12.2026", "-4.99", "", "Kreditkartenumsatz\n40476 DXsseldorf, 00\nDEU\nPAYPAL *PICNIC GMBH PI", "", "PAYPAL *PICNIC GMBH PI") + "\n" +
+			aqLine("TX", "8", "", "5232XXXX9649", "04.12.2026", "-3.86", "", "Vorgemerkt 323120000 Luebbecke DEU Lidl sagt Danke", "", "") + "\n" +
+			aqLine("TX", "7", "DE12100100100000000001", "1", "04.12.2026", "1500.00", "", "Gehalt Dezember", "Gutschrift", "") + "\n"))
+	if err != nil || len(txs) != 4 {
 		t.Fatalf("transactions = %+v, %v", txs, err)
 	}
 	if _, err := parseAqTransactions([]byte(aqLine("TX", "7", "too few"))); err == nil {
@@ -65,7 +66,8 @@ func TestParseAqbanking(t *testing.T) {
 	if b := giro.Bookings[1]; b.Payee != "Gutschrift" || b.Amount != 1500000 {
 		t.Errorf("booking without remote name = %+v", b)
 	}
-	if b := card.Bookings[0]; b.Payee != "PICNIC GMBH PI" || b.Amount != -4990 {
+	if b := card.Bookings[0]; b.Payee != "PICNIC GMBH PI" || b.Amount != -4990 ||
+		b.Memo != "PAYPAL *PICNIC GMBH PI, 40476 DXsseldorf, 00, DEU" {
 		t.Errorf("card booking = %+v", b)
 	}
 	if _, err := q.assemble(accs, []aqTransaction{{AccountID: "99", IBAN: "DE99", Date: "01.12.2026", Value: "1"}}, "2026-12-01", ""); err == nil {
@@ -160,8 +162,8 @@ for a in "$@"; do
 		if [ -n "$AQ_NOANSWER" ]; then echo 'accountInfoList {' > "$ctx"; else
 		printf 'accountInfoList {\n  accountInfo {\n    accountId="7"\n  }\n  accountInfo {\n    accountId="8"\n  }\n}\n' > "$ctx"; fi
 		exit 0 ;;
-	listtrans) printf '%s\n' "${R}TX${S}7${S}DE00${S}1${S}02.12.2026${S}-12.50${S}REWE Markt${S}REWE Markt, Berlin${S}${E}"
-		printf '%s\n' "${R}TX${S}8${S}${S}5232XXXX9649${S}03.12.2026${S}-4.99${S}${S}SHOP, Berlin${S}${E}"; exit 0 ;;
+	listtrans) printf '%s\n' "${R}TX${S}7${S}DE00${S}1${S}02.12.2026${S}-12.50${S}REWE Markt${S}REWE Markt, Berlin${S}${S}${E}"
+		printf '%s\n' "${R}TX${S}8${S}${S}5232XXXX9649${S}03.12.2026${S}-4.99${S}${S}Kreditkartenumsatz Berlin${S}${S}SHOP${E}"; exit 0 ;;
 	accountcmds) echo "Account 7: IBAN: DE00"; [ -n "$AQ_NOTX" ] || echo "  getTransactions"; echo "  getBalance"; exit 0 ;;
 	listtrans) echo "TX${S}7${S}DE00${S}1${S}02.12.2026${S}-12.50${S}REWE Markt${S}REWE Markt, Berlin${S}"
 		echo "TX${S}8${S}${S}5232XXXX9649${S}03.12.2026${S}-4.99${S}${S}SHOP, Berlin${S}"; exit 0 ;;
@@ -261,6 +263,25 @@ func TestPairImportsAcrossFetchers(t *testing.T) {
 	aqb.ImportID = new("AQB:-900:2026-12-01:def:1")
 	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{aqb}, 5, aqbankingPrefix); got[0] != -1 {
 		t.Errorf("a booking paired with another booking of the same fetcher: %v", got)
+	}
+	// Entered by hand and matched to an import of YNAB's bank link, which
+	// the API leaves out: YNAB would not match the booking to it again.
+	matched := ynab.TransactionDetail{ID: "e2", Date: "2026-12-02", Amount: -900, MatchedTransactionID: new("hidden")}
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{matched}, 5, aqbankingPrefix); got[0] != 0 {
+		t.Errorf("a booking did not pair with a transaction matched to YNAB's import: %v", got)
+	}
+	// Where the import is listed too, the pair is one booking.
+	imported := ynab.TransactionDetail{ID: "hidden", Date: "2026-12-01", Amount: -900, ImportID: new("YNAB:-900:2026-12-01:1"),
+		MatchedTransactionID: new("e2")}
+	twin := tx
+	twin.ImportID = ynab.Value("AQB:-900:2026-12-01:abc:2")
+	if got := pairImports([]ynab.SaveTransaction{tx, twin}, []ynab.TransactionDetail{matched, imported}, 5, aqbankingPrefix); got[0] < 0 || got[1] != -1 {
+		t.Errorf("a matched pair held two bookings: %v", got)
+	}
+	// Entered by hand and not matched: YNAB matches the import itself.
+	manual := ynab.TransactionDetail{ID: "e3", Date: "2026-12-01", Amount: -900}
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{manual}, 5, aqbankingPrefix); got[0] != -1 {
+		t.Errorf("a booking paired with a transaction YNAB matches itself: %v", got)
 	}
 }
 
@@ -414,6 +435,7 @@ func TestSetupFirstLogin(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", confDir)
 	t.Setenv("YNAB_SYNC_CONFIG", "")
 	t.Setenv("AQ_NOUSERS", "1")
+	t.Setenv("AQ_NOTX", "1")
 	syncPath := filepath.Join(confDir, appName, "sync.yaml")
 	if err := os.MkdirAll(filepath.Dir(syncPath), 0o700); err != nil {
 		t.Fatal(err)
@@ -431,9 +453,13 @@ func TestSetupFirstLogin(t *testing.T) {
 		"y",         // run adduser
 		"y",         // run getsysid
 		"1",         // TAN method BestSign, selected already
+		"Pixel 8",   // TAN medium
+		"y",         // run setTanMediumId
 		"y",         // run getaccounts
 		"n",         // skip getaccsepa
-		"3", "3",    // map no account
+		"1",         // giro to Checking, which AqBanking fetches no bookings of
+		"y",         // set preferCamtDownload, which does not help here
+		"3",         // card to none
 		"", "", "", "", "-", "", "", // matching as it is
 		"n", "n", // no dry run, no timer
 	}, "\n") + "\n"
@@ -454,13 +480,20 @@ func TestSetupFirstLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"adduser --tokentype=pintan --bank=10010010 --user=maxmuster --customer=maxmuster --server=" + postbankServer,
-		"getsysid --user=42", "listitanmodes --user=42", "getaccounts --user=42"} {
+		"getsysid --user=42", "listitanmodes --user=42", "setTanMediumId --user=42 --tanmediumid=Pixel 8", "getaccounts --user=42",
+		"addaccountflags --account=7 --flags=preferCamtDownload"} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("aqhbci-tool4 was not run with %s:\n%s\n%s", want, args, out.String())
 		}
 	}
 	if strings.Contains(string(args), "getaccsepa") {
 		t.Errorf("a step said no to ran:\n%s", args)
+	}
+	if !strings.Contains(out.String(), "a giro account") || !strings.Contains(out.String(), "AqBanking offers no bookings of DE00") {
+		t.Errorf("setup output:\n%s", out.String())
+	}
+	if data, _ := os.ReadFile(syncPath); strings.Contains(string(data), "Checking") {
+		t.Errorf("an account without bookings mapped:\n%s", data)
 	}
 }
 

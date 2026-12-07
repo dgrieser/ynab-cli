@@ -433,27 +433,51 @@ func (s *setup) tanMethod(ctx context.Context, q *aqbanking, u *aqUser) error {
 		s.say("The bank named no TAN methods yet; aqhbci-tool4 getsysid fetches them.")
 		return nil
 	}
-	options, initial := []string{}, -1
+	// Offered first: the one selected, else one approved in the app
+	// (decoupled), which a run of the timer can wait for, else one with a
+	// TAN from the app.
+	options, initial, rank := []string{}, 0, 0
 	for i, m := range methods {
 		label := m.ID + ": " + m.Name
-		if m.Selected {
+		r := 0
+		switch {
+		case m.Selected:
 			label += " (selected)"
-			initial = i
+			r = 3
+		case regexp.MustCompile(`(?i)decoupled|push`).MatchString(m.Name):
+			r = 2
+		case regexp.MustCompile(`(?i)bestsign|app`).MatchString(m.Name):
+			r = 1
 		}
-		if initial < 0 && regexp.MustCompile(`(?i)bestsign|decoupled|push|app`).MatchString(m.Name) {
-			initial = i
+		if r > rank {
+			initial, rank = i, r
 		}
 		options = append(options, label)
 	}
-	initial = max(initial, 0)
-	i, err := s.q.Choose("Which TAN method? (Postbank: BestSign)", options, initial)
+	i, err := s.q.Choose("Which TAN method? (Postbank: BestSign-Push, approved in the app)", options, initial)
 	if err != nil {
 		return err
 	}
-	if methods[i].Selected {
-		return nil
+	if !methods[i].Selected {
+		if _, err := s.toolStep(ctx, q, "Select "+methods[i].Name, "setitanmode", "--user="+u.UniqueID,
+			"--method="+methods[i].ID); err != nil {
+			return err
+		}
 	}
-	_, err = s.toolStep(ctx, q, "Select "+methods[i].Name, "setitanmode", "--user="+u.UniqueID, "--method="+methods[i].ID)
+	return s.tanMedium(ctx, q, u)
+}
+
+// tanMedium names the device the bank sends approvals to: Postbank answers
+// "9210 Name des TAN-Medium erforderlich" without it.
+func (s *setup) tanMedium(ctx context.Context, q *aqbanking, u *aqUser) error {
+	s.say("\nThe bank may want the name of the device that approves (the TAN medium):")
+	s.say("the name your phone has in the BestSign app, as online banking lists it")
+	s.say("under the BestSign devices. Copy it exactly; leave it empty to skip.")
+	name, err := s.q.Ask("Name of the device", "")
+	if err != nil || name == "" {
+		return err
+	}
+	_, err = s.toolStep(ctx, q, "Set the device", "setTanMediumId", "--user="+u.UniqueID, "--tanmediumid="+name)
 	return err
 }
 
@@ -499,7 +523,7 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 		}
 		options = append(options, "none: do not sync it")
 		i, err := s.q.Choose(fmt.Sprintf("Bank account %s, a %s account: which YNAB account do its bookings go to?",
-			label, acc.Kind()), options, initial)
+			label, acc.kindLabel()), options, initial)
 		if err != nil {
 			return false, err
 		}
@@ -512,6 +536,16 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 			continue
 		}
 		a := open[i]
+		ok, err := s.offersBookings(ctx, q, acc)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			s.say("AqBanking offers no bookings of %s, and a sync with it would import nothing:", acc.ID())
+			s.say("left out. Run 'ynab setup' again once 'aqbanking-cli accountcmds --aid=%s'", acc.UniqueID)
+			s.say("lists getTransactions.")
+			continue
+		}
 		cfg.Aqbanking.Accounts[acc.ID()] = a.Name
 		if acc.Kind() == "card" {
 			cards = true
@@ -522,6 +556,23 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 		}
 	}
 	return cards, nil
+}
+
+// offersBookings tells whether AqBanking fetches the bookings of acc. Where
+// it does not, it offers to set the flag preferCamtDownload, which banks such
+// as Postbank want: they send the bookings of a current account only as camt.
+func (s *setup) offersBookings(ctx context.Context, q *aqbanking, acc aqAccount) (bool, error) {
+	ok, err := q.fetchesTransactions(ctx, acc)
+	if err != nil || ok || acc.Kind() == "card" {
+		return ok, err
+	}
+	s.say("AqBanking does not fetch the bookings of %s yet. Banks such as Postbank send them", acc.ID())
+	s.say("only in the camt format, which the account flag preferCamtDownload asks for.")
+	if done, err := s.toolStep(ctx, q, "Ask for camt", "addaccountflags", "--account="+acc.UniqueID,
+		"--flags=preferCamtDownload"); err != nil || !done {
+		return false, err
+	}
+	return q.fetchesTransactions(ctx, acc)
 }
 
 // matching asks how bookings are matched to what is planned.

@@ -77,6 +77,19 @@ func (a aqAccount) Kind() string {
 	return "giro"
 }
 
+// kindLabel names the kind of the account for the user.
+func (a aqAccount) kindLabel() string {
+	switch strings.ToLower(a.Type) {
+	case "creditcard":
+		return "card"
+	case "credit":
+		return "loan"
+	case "savings", "moneymarket":
+		return "savings"
+	}
+	return "giro"
+}
+
 // aqAccountMatches tells whether key, an IBAN, account or card number or
 // unique id, names the account.
 func aqAccountMatches(acc aqAccount, key string) bool {
@@ -227,15 +240,18 @@ type aqTransaction struct {
 	Date       string
 	Value      string
 	RemoteName string
-	Purpose    string
-	Text       string
+	// Purpose holds the lines of the purpose, one per line.
+	Purpose string
+	Text    string
+	// Ref is the bank's reference; for a card, the name of the merchant.
+	Ref string
 }
 
 // transactions lists the booked transactions of a context file.
 func (q *aqbanking) transactions(ctx context.Context, ctxFile string) ([]aqTransaction, error) {
 	tmpl := aqTemplate("TX", "$(uniqueAccountId)", "$(localIban)", "$(localAccountNumber)",
-		"$(dateOrValutaDateAsString)", "$(valueAsString)", "$(remoteName)", "$(purposeInOneLine)",
-		"$(transactionText)")
+		"$(dateOrValutaDateAsString)", "$(valueAsString)", "$(remoteName)", "$(purpose)",
+		"$(transactionText)", "$(fiId)")
 	out, err := q.output(ctx, "listtrans", "--ctxfile="+ctxFile, "--transactiontype=statement", "--template="+tmpl)
 	if err != nil {
 		return nil, err
@@ -244,12 +260,12 @@ func (q *aqbanking) transactions(ctx context.Context, ctxFile string) ([]aqTrans
 }
 
 func parseAqTransactions(out []byte) ([]aqTransaction, error) {
-	records, err := aqRecords(out, "TX", 9)
+	records, err := aqRecords(out, "TX", 10)
 	var txs []aqTransaction
 	for _, f := range records {
 		txs = append(txs, aqTransaction{AccountID: strings.TrimSpace(f[1]), IBAN: strings.TrimSpace(f[2]),
 			Number: strings.TrimSpace(f[3]), Date: strings.TrimSpace(f[4]), Value: strings.TrimSpace(f[5]),
-			RemoteName: f[6], Purpose: f[7], Text: f[8]})
+			RemoteName: f[6], Purpose: f[7], Text: f[8], Ref: f[9]})
 	}
 	return txs, err
 }
@@ -279,15 +295,16 @@ func aqRecords(out []byte, tag string, n int) ([][]string, error) {
 }
 
 // booking turns a transaction of an account of kind into a booking, as
-// import-csv reads it from the exports of the bank.
-func (t aqTransaction) booking(kind string) (bankcsv.Booking, error) {
+// import-csv reads it from the exports of the bank; false for a booking of a
+// card the bank has only reserved so far.
+func (t aqTransaction) booking(kind string) (bankcsv.Booking, bool, error) {
 	d, err := time.Parse("02.01.2006", t.Date)
 	if err != nil {
-		return bankcsv.Booking{}, fmt.Errorf("date %q: %w", t.Date, err)
+		return bankcsv.Booking{}, false, fmt.Errorf("date %q: %w", t.Date, err)
 	}
 	amount, err := ynab.ParseAmount(t.Value)
 	if err != nil {
-		return bankcsv.Booking{}, fmt.Errorf("amount %q: %w", t.Value, err)
+		return bankcsv.Booking{}, false, fmt.Errorf("amount %q: %w", t.Value, err)
 	}
 	b := bankcsv.Booking{Date: d.Format(time.DateOnly), Amount: amount, Memo: bankcsv.Clean(t.Purpose)}
 	if kind == "card" {
@@ -295,7 +312,12 @@ func (t aqTransaction) booking(kind string) (bankcsv.Booking, error) {
 		// tells the statement that bills it, as AqBanking does not pass on
 		// the bank's billed flag; the day of the purchase only where the
 		// bank names no booking day yet.
-		b.Payee = bankcsv.CardPayee(t.Purpose)
+		memo, booked := cardMemo(t.Purpose, t.Ref)
+		if !booked {
+			return bankcsv.Booking{}, false, nil
+		}
+		b.Memo = memo
+		b.Payee = bankcsv.CardPayee(memo)
 		if b.Payee == "" {
 			b.Payee = bankcsv.Clean(t.RemoteName)
 		}
@@ -308,7 +330,43 @@ func (t aqTransaction) booking(kind string) (bankcsv.Booking, error) {
 	if b.Payee == "" {
 		b.Payee = bankcsv.Truncate(b.Memo, 50)
 	}
-	return b, nil
+	return b, true, nil
+}
+
+// cardMemo is the memo of a card booking as the CSV export of the bank has
+// it: the merchant, then the place and the country. AqBanking gives the
+// lines of the bank's text, the country and the merchant as the purpose,
+// the merchant also as the reference, and the bank starts the text with
+// "Kreditkartenumsatz", or with "Vorgemerkt" for a purchase it has only
+// reserved: false for those, which the bank books later under another text
+// and another day.
+func cardMemo(purpose, merchant string) (string, bool) {
+	var lines []string
+	for _, l := range strings.Split(purpose, "\n") {
+		if l = bankcsv.Clean(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) > 0 {
+		first, rest, _ := strings.Cut(lines[0], " ")
+		switch {
+		case strings.EqualFold(first, "Vorgemerkt"):
+			return "", false
+		case strings.EqualFold(first, "Kreditkartenumsatz"):
+			if rest = strings.TrimSpace(rest); rest != "" {
+				lines[0] = rest
+			} else {
+				lines = lines[1:]
+			}
+		}
+	}
+	if merchant = bankcsv.Clean(merchant); merchant != "" {
+		if n := len(lines); n > 0 && lines[n-1] == merchant {
+			lines = lines[:n-1]
+		}
+		lines = append([]string{merchant}, lines...)
+	}
+	return strings.Join(lines, ", "), true
 }
 
 // fetch requests the bookings of all accounts of AqBanking since the day
@@ -508,11 +566,11 @@ func (q *aqbanking) assemble(accs []aqAccount, txs []aqTransaction, since, until
 		if !ok {
 			return f, fmt.Errorf("a booking of %s on %s belongs to no account AqBanking lists", t.IBAN+t.Number, t.Date)
 		}
-		b, err := t.booking(f.Accounts[i].Kind)
+		b, ok, err := t.booking(f.Accounts[i].Kind)
 		if err != nil {
 			return f, fmt.Errorf("%s: %w", f.Accounts[i].ID, err)
 		}
-		if b.Date < since {
+		if !ok || b.Date < since {
 			continue
 		}
 		f.Accounts[i].Bookings = append(f.Accounts[i].Bookings, b)

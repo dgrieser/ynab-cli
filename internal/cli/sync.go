@@ -314,12 +314,29 @@ func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, 
 		}
 	}
 	sort.SliceStable(order, func(x, y int) bool { return *txs[order[x]].Date < *txs[order[y]].Date })
+	listed := map[string]bool{}
+	for _, e := range existing {
+		if !e.Deleted {
+			listed[e.ID] = true
+		}
+	}
 	free := make([]int, 0, len(existing))
 	for i, e := range existing {
-		// An earlier sync with the same fetcher gave each booking its own
-		// id: one not among txs is another booking, perhaps outside the
-		// dates fetched.
-		if !used[i] && !e.Deleted && e.ImportID != nil && !strings.HasPrefix(*e.ImportID, prefix+":") {
+		if used[i] || e.Deleted {
+			continue
+		}
+		switch {
+		case e.ImportID != nil:
+			// An earlier sync with the same fetcher gave each booking its
+			// own id: one not among txs is another booking, perhaps
+			// outside the dates fetched.
+			if !strings.HasPrefix(*e.ImportID, prefix+":") {
+				free = append(free, i)
+			}
+		case e.MatchedTransactionID != nil && !listed[*e.MatchedTransactionID]:
+			// Entered by hand and matched to an import of the bank link
+			// of YNAB, which the API does not list: it holds a booking
+			// as well. YNAB does not match an import to it again.
 			free = append(free, i)
 		}
 	}

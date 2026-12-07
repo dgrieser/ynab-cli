@@ -136,9 +136,13 @@ up:
 2. It adds your bank login to AqBanking with `aqhbci-tool4`, shows each
    command first and runs it on your terminal: AqBanking asks for your PIN,
    and the bank for an approval in the app. It selects the TAN method
-   (BestSign) and fetches your accounts.
+   (BestSign-Push, approved in the app), names the device that approves (the
+   TAN medium, which Postbank wants) and fetches your accounts.
 3. It asks which YNAB account each bank account goes to
-   (`aqbanking.accounts`), and how to match bookings (below).
+   (`aqbanking.accounts`), and how to match bookings (below). Where AqBanking
+   fetches no bookings of an account, it sets the account flag
+   `preferCamtDownload`: Postbank sends those of current accounts only as
+   camt.
 4. It offers a dry run, and a systemd timer that syncs on its own.
 
 Then:
@@ -162,7 +166,9 @@ Kreditwirtschaft. Set `fetcher: ynab-fints` to use it.
 `sync` leaves out bookings YNAB
 already holds: those an earlier sync imported, and those with a transaction
 from the bank link or `import-csv` with the same amount and a date at most
-`match_days` apart. It imports the rest the way `import-csv`
+`match_days` apart, a transaction entered by hand and matched to an import of
+the bank link included. Card bookings the bank has only reserved so far
+("Vorgemerkt") wait until it books them. It imports the rest the way `import-csv`
 does. Do not sync an account that YNAB itself links to the bank: unlink it in
 YNAB once `sync` works for it.
 
