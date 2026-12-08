@@ -214,6 +214,16 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	if err := r.finishPending(acc); err != nil {
 		return nil, err
 	}
+	// What the bank has only reserved is entered apart, without import id.
+	var reserved, bookings []bankcsv.Booking
+	for _, b := range fa.Bookings {
+		if b.Reserved {
+			reserved = append(reserved, b)
+		} else {
+			bookings = append(bookings, b)
+		}
+	}
+	fa.Bookings = bookings
 	all := importTransactions(r.prefix, acc.ID, [][]bankcsv.Booking{fa.Bookings}, r.from, o.Approved, r.payees)
 	// The bank name of each booking, by import id; payees.aliases give
 	// some of them the payee to import them to.
@@ -236,6 +246,10 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		}
 	}
 	since := addDays(start, -max(o.LookBackDays, o.MatchDays, o.Estimates.Days))
+	// Reservations are listed whatever their day: what holds them may be older.
+	for _, b := range reserved {
+		since = min(since, addDays(b.Date, -max(o.MatchDays, o.YNABMatchDays)))
+	}
 	if fa.Kind == "card" {
 		// The payments need every transaction after the last statement,
 		// which closed at most two months before the end of the fetch.
@@ -363,16 +377,63 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		imp, _ := tx.ImportID.Get()
 		bookedOn[imp] = *tx.Date
 	}
+	// A booking that takes a reservation sync entered is new spending all
+	// the same: the reservation used up no estimate.
+	reservedIDs := map[string]bool{}
+	reservedCat := map[string]string{}
+	reservedSplit := map[string][]spendPart{} // of a reservation split into categories, its parts
+	for _, e := range existing {
+		if isReserved(e) {
+			reservedIDs[e.ID] = true
+			if c := str(e.CategoryID); c != "" {
+				reservedCat[e.ID] = c
+			}
+			if ps := splitParts(e); len(ps) > 0 {
+				reservedSplit[e.ID] = ps
+			}
+		}
+	}
 	newIdx := map[int]bool{}
+	viaReserved := map[int]bool{}        // bookings that take a reservation, which YNAB holds already
+	viaCat := map[string]string{}        // import id: the category of the reservation it takes
+	viaSplit := map[string][]spendPart{} // import id: the parts of the split reservation it takes
 	for i, tx := range fresh {
 		imp, _ := tx.ImportID.Get()
 		if id, ok := adjusted[i]; ok {
 			booked[id] = imp
+			if reservedIDs[id] {
+				newIdx[i], viaReserved[i] = true, true
+				if c, ok := reservedCat[id]; ok {
+					viaCat[imp] = c
+				}
+				if ps, ok := reservedSplit[id]; ok {
+					viaSplit[imp] = ps
+				}
+			}
 			continue
 		}
 		isBooked := func(id string) bool { _, ok := booked[id]; return ok }
-		if twin := openTwin(existing, tx, o.YNABMatchDays, isBooked); twin != "" {
+		twin := openTwin(existing, tx, o.YNABMatchDays, isBooked)
+		if twin == "" {
+			// YNAB matches a reservation split into categories as well.
+			for _, e := range existing {
+				if reservedIDs[e.ID] && !isBooked(e.ID) && e.Amount == *tx.Amount && dayGap(e.Date, *tx.Date) <= o.YNABMatchDays {
+					twin = e.ID
+					break
+				}
+			}
+		}
+		if twin != "" {
 			booked[twin] = imp
+			if reservedIDs[twin] {
+				newIdx[i], viaReserved[i] = true, true
+				if c, ok := reservedCat[twin]; ok {
+					viaCat[imp] = c
+				}
+				if ps, ok := reservedSplit[twin]; ok {
+					viaSplit[imp] = ps
+				}
+			}
 			continue
 		}
 		newIdx[i] = true
@@ -402,11 +463,19 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		for i, tx := range fresh {
 			if newIdx[i] {
 				imp, _ := tx.ImportID.Get()
+				memo, _ := tx.Memo.Get()
+				// A split reservation spends in the categories of its parts.
+				if ps := viaSplit[imp]; len(ps) > 0 {
+					for _, p := range ps {
+						spends = append(spends, spend{Date: *tx.Date, Amount: p.Amount, Payees: names[i], Memo: memo,
+							CategoryID: p.CategoryID})
+					}
+					continue
+				}
 				cat, ok := category[imp]
 				if !ok {
 					cat = m.lastCategory(names[i], existing)
 				}
-				memo, _ := tx.Memo.Get()
 				spends = append(spends, spend{Date: *tx.Date, Amount: *tx.Amount, Payees: names[i], Memo: memo, CategoryID: cat})
 			}
 		}
@@ -421,7 +490,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		}
 		return m.useEstimates(spends, unbooked, p)
 	}
-	changes := estimates(newIdx, func(id string) bool { _, ok := booked[id]; return ok }, nil)
+	changes := estimates(newIdx, func(id string) bool { _, ok := booked[id]; return ok }, viaCat)
 	var standing []ynab.TransactionDetail // the estimates bookings may use up
 	for _, e := range existing {
 		if o.Estimates.Enabled && m.isEstimate(e) && e.TransferAccountID == nil && e.Amount < 0 {
@@ -460,8 +529,9 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 				id, _ := tx.ImportID.Get()
 				sent[id] = true
 			}
-			merged := map[string]bool{}     // import ids and planned transactions YNAB matched
-			category := map[string]string{} // import id: the category YNAB gave
+			merged := map[string]bool{}       // import ids and planned transactions YNAB matched
+			mergedInto := map[string]string{} // import id: the planned transaction YNAB matched it to
+			category := map[string]string{}   // import id: the category YNAB gave
 			for _, t := range created.Transactions {
 				if t.ImportID == nil && t.MatchedTransactionID != nil {
 					local[t.ID] = t // booked now: no longer a planned payment
@@ -473,6 +543,13 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 				}
 				if t.MatchedTransactionID != nil {
 					merged[*t.ImportID] = true
+					mergedInto[*t.ImportID] = *t.MatchedTransactionID
+					if cat, ok := reservedCat[*t.MatchedTransactionID]; ok {
+						category[*t.ImportID] = cat // spending in the reservation's category
+					}
+					if ps, ok := reservedSplit[*t.MatchedTransactionID]; ok {
+						viaSplit[*t.ImportID] = ps
+					}
 					merged[*t.MatchedTransactionID] = true
 					r.bookedNow[*t.MatchedTransactionID] = true
 					continue // merged into a planned one
@@ -496,7 +573,9 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			actual := map[int]bool{}
 			for i, tx := range fresh {
 				imp, _ := tx.ImportID.Get()
-				if _, ok := adjusted[i]; !ok && !merged[imp] && !slices.Contains(created.DuplicateImportIDs, imp) {
+				adj, isAdjusted := adjusted[i]
+				if (!isAdjusted || reservedIDs[adj]) && (!merged[imp] || reservedIDs[mergedInto[imp]]) &&
+					!slices.Contains(created.DuplicateImportIDs, imp) {
 					actual[i] = true
 				}
 			}
@@ -513,7 +592,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 				local[id] = e
 			}
 			for i, tx := range fresh {
-				if !newIdx[i] {
+				if !newIdx[i] || viaReserved[i] {
 					continue
 				}
 				id := "new:" + strconv.Itoa(i)
@@ -545,6 +624,41 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	}
 	if !a.dryRun {
 		r.clearPending(acc)
+	}
+
+	// The transactions as this run left them: estimates used up, bookings
+	// imported.
+	current := make([]ynab.TransactionDetail, 0, len(local))
+	for _, t := range local {
+		current = append(current, t)
+	}
+	sort.Slice(current, func(i, j int) bool {
+		if current[i].Date != current[j].Date {
+			return current[i].Date < current[j].Date
+		}
+		return current[i].ID < current[j].ID
+	})
+	resv, err := r.syncReserved(acc, reserved, fa.Reservations, current, rules, func(id string) bool { return r.bookedNow[id] })
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range resv.added {
+		local[t.ID] = t
+		balance += t.Amount
+	}
+	for _, t := range resv.dropped {
+		delete(local, t.ID)
+		balance -= t.Amount
+	}
+	// A reservation is billed by a statement to come.
+	if o.Cards.UnbilledToNext {
+		for _, t := range append(resv.added, resv.kept...) {
+			unbilled[t.ID] = true
+		}
+	}
+	if len(reserved) > 0 {
+		notice.Infof("%s: %d reserved by the bank, %d entered now, %d reservations dropped", acc.Name,
+			len(reserved), len(resv.added), len(resv.dropped))
 	}
 
 	if fa.Kind == "card" && o.Cards.SettlePayments {

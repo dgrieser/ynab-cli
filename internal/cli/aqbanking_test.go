@@ -57,7 +57,7 @@ func TestParseAqbanking(t *testing.T) {
 		t.Fatal(err)
 	}
 	giro, card := f.Accounts[0], f.Accounts[1]
-	if giro.YNABAccount != "Konto" || len(giro.Bookings) != 2 || card.YNABAccount != "Mastercard" || len(card.Bookings) != 1 {
+	if giro.YNABAccount != "Konto" || len(giro.Bookings) != 2 || card.YNABAccount != "Mastercard" || len(card.Bookings) != 2 {
 		t.Fatalf("fetched = %+v", f)
 	}
 	if b := giro.Bookings[0]; b.Date != "2026-12-02" || b.Amount != -12500 || b.Payee != "REWE Markt" || b.Memo != "REWE SAGT DANKE 1234" {
@@ -67,8 +67,11 @@ func TestParseAqbanking(t *testing.T) {
 		t.Errorf("booking without remote name = %+v", b)
 	}
 	if b := card.Bookings[0]; b.Payee != "PICNIC GMBH PI" || b.Amount != -4990 ||
-		b.Memo != "PAYPAL *PICNIC GMBH PI, 40476 DXsseldorf, 00, DEU" {
+		b.Memo != "PAYPAL *PICNIC GMBH PI, 40476 DXsseldorf, 00, DEU" || b.Reserved {
 		t.Errorf("card booking = %+v", b)
+	}
+	if b := card.Bookings[1]; !b.Reserved || b.Amount != -3860 || b.Memo != "323120000 Luebbecke DEU Lidl sagt Danke" {
+		t.Errorf("reserved card booking = %+v", b)
 	}
 	if _, err := q.assemble(accs, []aqTransaction{{AccountID: "99", IBAN: "DE99", Date: "01.12.2026", Value: "1"}}, "2026-12-01", ""); err == nil {
 		t.Error("booking of an unknown account accepted")
@@ -444,22 +447,22 @@ func TestSetupFirstLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	answers := strings.Join([]string{
-		"2",         // plan: none
-		"y",         // set up the sync
-		"",          // bank code: Postbank
-		"",          // server: Postbank
-		"maxmuster", // Postbank ID
-		"",          // customer id: the same
-		"y",         // run adduser
-		"y",         // run getsysid
-		"1",         // TAN method BestSign, selected already
-		"Pixel 8",   // TAN medium
-		"y",         // run setTanMediumId
-		"y",         // run getaccounts
-		"n",         // skip getaccsepa
-		"1",         // giro to Checking, which AqBanking fetches no bookings of
-		"y",         // set preferCamtDownload, which does not help here
-		"3",         // card to none
+		"2",                         // plan: none
+		"y",                         // set up the sync
+		"",                          // bank code: Postbank
+		"",                          // server: Postbank
+		"maxmuster",                 // Postbank ID
+		"",                          // customer id: the same
+		"y",                         // run adduser
+		"y",                         // run getsysid
+		"1",                         // TAN method BestSign, selected already
+		"Pixel 8",                   // TAN medium
+		"y",                         // run setTanMediumId
+		"y",                         // run getaccounts
+		"n",                         // skip getaccsepa
+		"1",                         // giro to Checking, which AqBanking fetches no bookings of
+		"y",                         // set preferCamtDownload, which does not help here
+		"3",                         // card to none
 		"", "", "", "", "-", "", "", // matching as it is
 		"n", "n", // no dry run, no timer
 	}, "\n") + "\n"

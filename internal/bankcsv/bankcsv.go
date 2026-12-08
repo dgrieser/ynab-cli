@@ -43,6 +43,10 @@ type Booking struct {
 	// Billed tells, for a card, whether a statement holds the booking yet;
 	// nil where the source does not say.
 	Billed *bool `json:"billed,omitempty"`
+	// Reserved tells, for a card, that the bank has only reserved the
+	// amount so far (vorgemerkt): it books it later, under another text and
+	// often on another day.
+	Reserved bool `json:"reserved,omitempty"`
 }
 
 // layout describes the columns of a format.

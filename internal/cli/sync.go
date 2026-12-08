@@ -39,6 +39,10 @@ type fetchedAccount struct {
 	Bookings    []bankcsv.Booking `json:"bookings"`
 	// Statement is what the bank says about the statements of a card.
 	Statement *cardStatement `json:"statement"`
+	// Reservations tells that Bookings hold every reservation the bank
+	// lists for the account: one sync entered that is not among them was
+	// dropped by the bank.
+	Reservations bool `json:"reservations,omitempty"`
 }
 
 type cardStatement struct {
@@ -76,6 +80,12 @@ and a date at most match_days apart. The others are imported as import-csv
 does: YNAB matches them to transactions entered by hand or from a schedule
 of the same amount. The bookings are cleared, and left for review unless
 approved.
+
+A card purchase the bank has only reserved ("Vorgemerkt") is entered
+uncleared, without import id and with a memo starting "Vorgemerkt: ",
+unless a transaction of its amount is entered already: YNAB matches the
+booking to it once the bank books it. One the bank no longer reserves and no
+booking took is deleted.
 
 What was planned in YNAB is brought in line with what the bank booked:
 

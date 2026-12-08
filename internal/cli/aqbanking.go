@@ -295,16 +295,15 @@ func aqRecords(out []byte, tag string, n int) ([][]string, error) {
 }
 
 // booking turns a transaction of an account of kind into a booking, as
-// import-csv reads it from the exports of the bank; false for a booking of a
-// card the bank has only reserved so far.
-func (t aqTransaction) booking(kind string) (bankcsv.Booking, bool, error) {
+// import-csv reads it from the exports of the bank.
+func (t aqTransaction) booking(kind string) (bankcsv.Booking, error) {
 	d, err := time.Parse("02.01.2006", t.Date)
 	if err != nil {
-		return bankcsv.Booking{}, false, fmt.Errorf("date %q: %w", t.Date, err)
+		return bankcsv.Booking{}, fmt.Errorf("date %q: %w", t.Date, err)
 	}
 	amount, err := ynab.ParseAmount(t.Value)
 	if err != nil {
-		return bankcsv.Booking{}, false, fmt.Errorf("amount %q: %w", t.Value, err)
+		return bankcsv.Booking{}, fmt.Errorf("amount %q: %w", t.Value, err)
 	}
 	b := bankcsv.Booking{Date: d.Format(time.DateOnly), Amount: amount, Memo: bankcsv.Clean(t.Purpose)}
 	if kind == "card" {
@@ -312,12 +311,8 @@ func (t aqTransaction) booking(kind string) (bankcsv.Booking, bool, error) {
 		// tells the statement that bills it, as AqBanking does not pass on
 		// the bank's billed flag; the day of the purchase only where the
 		// bank names no booking day yet.
-		memo, booked := cardMemo(t.Purpose, t.Ref)
-		if !booked {
-			return bankcsv.Booking{}, false, nil
-		}
-		b.Memo = memo
-		b.Payee = bankcsv.CardPayee(memo)
+		b.Memo, b.Reserved = cardMemo(t.Purpose, t.Ref)
+		b.Payee = bankcsv.CardPayee(b.Memo)
 		if b.Payee == "" {
 			b.Payee = bankcsv.Clean(t.RemoteName)
 		}
@@ -330,7 +325,7 @@ func (t aqTransaction) booking(kind string) (bankcsv.Booking, bool, error) {
 	if b.Payee == "" {
 		b.Payee = bankcsv.Truncate(b.Memo, 50)
 	}
-	return b, true, nil
+	return b, nil
 }
 
 // cardMemo is the memo of a card booking as the CSV export of the bank has
@@ -338,9 +333,8 @@ func (t aqTransaction) booking(kind string) (bankcsv.Booking, bool, error) {
 // lines of the bank's text, the country and the merchant as the purpose,
 // the merchant also as the reference, and the bank starts the text with
 // "Kreditkartenumsatz", or with "Vorgemerkt" for a purchase it has only
-// reserved: false for those, which the bank books later under another text
-// and another day.
-func cardMemo(purpose, merchant string) (string, bool) {
+// reserved: true for those.
+func cardMemo(purpose, merchant string) (memo string, reserved bool) {
 	var lines []string
 	for _, l := range strings.Split(purpose, "\n") {
 		if l = bankcsv.Clean(l); l != "" {
@@ -349,10 +343,8 @@ func cardMemo(purpose, merchant string) (string, bool) {
 	}
 	if len(lines) > 0 {
 		first, rest, _ := strings.Cut(lines[0], " ")
-		switch {
-		case strings.EqualFold(first, "Vorgemerkt"):
-			return "", false
-		case strings.EqualFold(first, "Kreditkartenumsatz"):
+		reserved = strings.EqualFold(first, "Vorgemerkt")
+		if reserved || strings.EqualFold(first, "Kreditkartenumsatz") {
 			if rest = strings.TrimSpace(rest); rest != "" {
 				lines[0] = rest
 			} else {
@@ -366,7 +358,7 @@ func cardMemo(purpose, merchant string) (string, bool) {
 		}
 		lines = append([]string{merchant}, lines...)
 	}
-	return strings.Join(lines, ", "), true
+	return strings.Join(lines, ", "), reserved
 }
 
 // fetch requests the bookings of all accounts of AqBanking since the day
@@ -546,7 +538,7 @@ func (q *aqbanking) assemble(accs []aqAccount, txs []aqTransaction, since, until
 	f := fetched{Since: since, Until: until}
 	byUnique, byID := map[string]int{}, map[string]int{}
 	for _, a := range accs {
-		f.Accounts = append(f.Accounts, fetchedAccount{ID: a.ID(), Kind: a.Kind(), Name: a.Name,
+		f.Accounts = append(f.Accounts, fetchedAccount{ID: a.ID(), Kind: a.Kind(), Name: a.Name, Reservations: a.Kind() == "card",
 			YNABAccount: q.s.ynabAccount(a), Bookings: []bankcsv.Booking{}})
 		i := len(f.Accounts) - 1
 		byUnique[a.UniqueID] = i
@@ -566,11 +558,13 @@ func (q *aqbanking) assemble(accs []aqAccount, txs []aqTransaction, since, until
 		if !ok {
 			return f, fmt.Errorf("a booking of %s on %s belongs to no account AqBanking lists", t.IBAN+t.Number, t.Date)
 		}
-		b, ok, err := t.booking(f.Accounts[i].Kind)
+		b, err := t.booking(f.Accounts[i].Kind)
 		if err != nil {
 			return f, fmt.Errorf("%s: %w", f.Accounts[i].ID, err)
 		}
-		if !ok || b.Date < since {
+		// What the bank reserves it lists whatever the day: sync tells by
+		// the list which reservations it dropped.
+		if b.Date < since && !b.Reserved {
 			continue
 		}
 		f.Accounts[i].Bookings = append(f.Accounts[i].Bookings, b)

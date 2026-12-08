@@ -167,8 +167,11 @@ Kreditwirtschaft. Set `fetcher: ynab-fints` to use it.
 already holds: those an earlier sync imported, and those with a transaction
 from the bank link or `import-csv` with the same amount and a date at most
 `match_days` apart, a transaction entered by hand and matched to an import of
-the bank link included. Card bookings the bank has only reserved so far
-("Vorgemerkt") wait until it books them. It imports the rest the way `import-csv`
+the bank link included. Card purchases the bank has only reserved so far
+("Vorgemerkt") are entered uncleared, without import id, with a memo starting
+`Vorgemerkt:`, unless a transaction of that amount is entered already. Once
+the bank books one, YNAB matches the booking to it, and its category stays; a
+reservation the bank drops is deleted. It imports the rest the way `import-csv`
 does. Do not sync an account that YNAB itself links to the bank: unlink it in
 YNAB once `sync` works for it.
 

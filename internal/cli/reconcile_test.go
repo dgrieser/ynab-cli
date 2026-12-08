@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -436,5 +437,72 @@ func TestPairPlannedMemoTolerance(t *testing.T) {
 	other.Memo = ynab.Value("ABRECHNUNG KREDITKARTE - XXXXXXXXXXXX1111")
 	if got := far.pairPlanned([]ynab.SaveTransaction{other}, names, []ynab.TransactionDetail{pay}, 5, false); len(got) != 0 {
 		t.Errorf("another card paired: %+v", got)
+	}
+}
+
+// TestSyncReserved: what the bank only reserved is entered uncleared without
+// import id, unless entered already; a reservation entered earlier that the
+// bank dropped is deleted, one a booking takes is kept.
+func TestSyncReserved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-12-01","until":"2026-12-12","accounts":[
+		{"id":"5415","kind":"card","name":"Card","ynab_account":"savings","reservations":true,
+		 "bookings":[
+			{"date":"2026-12-06","amount":-30000,"payee":"Kaufland","memo":"Kaufland, Luebbecke","reserved":true},
+			{"date":"2026-12-05","amount":-12000,"payee":"Rossmann","memo":"Rossmann, Luebbecke","reserved":true},
+			{"date":"2026-12-04","amount":-7000,"payee":"Baecker","memo":"Baecker, Luebbecke","reserved":true},
+			{"date":"2026-12-04","amount":-4500,"payee":"Apotheke","memo":"Apotheke, Luebbecke"}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tx := func(id, date string, amount int, memo string) string {
+		return fmt.Sprintf(`{"id":%q,"date":%q,"amount":%d,"cleared":"uncleared","memo":%q,"account_id":%q,"subtransactions":[]}`,
+			id, date, amount, memo, savingsID)
+	}
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		if method == "GET" && strings.HasSuffix(path, "/accounts/"+savingsID+"/transactions") {
+			return `{"transactions":[` + strings.Join([]string{
+				tx("kept", "2026-12-05", -12000, "Vorgemerkt: Rossmann, Luebbecke"),
+				tx("gone", "2026-12-03", -9000, "Vorgemerkt: Lidl, Luebbecke"),
+				tx("old", "2026-11-20", -8000, "Vorgemerkt: Picnic"),
+				tx("taken", "2026-12-02", -4500, "Vorgemerkt: Apotheke, Luebbecke"),
+				tx("hand", "2026-12-04", -7000, "Brötchen"),
+				tx("later", "2026-12-14", -6000, "Vorgemerkt: after the fetch"),
+			}, ",") + `],"server_knowledge":1}`, true
+		}
+		if method == "GET" && strings.HasSuffix(path, "/scheduled_transactions") {
+			return `{"scheduled_transactions":[],"server_knowledge":1}`, true
+		}
+		return "", false
+	}}
+	out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	for _, want := range []string{`"memo": "Vorgemerkt: Kaufland, Luebbecke"`, `"cleared": "uncleared"`,
+		"DELETE ", "/transactions/gone", "reservation the bank dropped", "reserved by the bank, entered uncleared"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %s:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{"/transactions/kept", "/transactions/old", "/transactions/taken", "/transactions/hand", "/transactions/later",
+		`"memo": "Vorgemerkt: Rossmann`, `"memo": "Vorgemerkt: Baecker`} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("output holds %s:\n%s", unwanted, out)
+		}
+	}
+	if n := strings.Count(out, `"import_id"`); n != 1 {
+		t.Errorf("%d import ids, want only that of the booking:\n%s", n, out)
+	}
+	// A fetch that does not list every reservation deletes none.
+	if err := os.WriteFile(path, []byte(strings.Replace(data, `"reservations":true,`, "", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if strings.Contains(out, "DELETE ") || !strings.Contains(out, `"memo": "Vorgemerkt: Kaufland, Luebbecke"`) {
+		t.Errorf("incomplete fetch:\n%s", out)
 	}
 }

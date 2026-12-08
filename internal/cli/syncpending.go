@@ -31,10 +31,20 @@ type pending struct {
 	Names map[string][]string `json:"names"`
 	// Before are the ids of the transactions of the account before the
 	// import: those a booking was matched to.
-	Before    []string                 `json:"before"`
+	Before []string `json:"before"`
+	// Reserved are the reservations sync entered among those: a booking
+	// matched to one is new spending all the same, in its categories.
+	Reserved  map[string]reservedHold  `json:"reserved,omitempty"`
 	Estimates []ynab.TransactionDetail `json:"estimates"`
 	Rules     matchRules               `json:"rules"`
 	Periods   pendingPeriods           `json:"periods"`
+}
+
+// reservedHold is a reservation sync entered: its category, or the parts it
+// was split into.
+type reservedHold struct {
+	CategoryID string      `json:"category_id,omitempty"`
+	Parts      []spendPart `json:"parts,omitempty"`
 }
 
 type pendingPeriods struct {
@@ -81,6 +91,12 @@ func (r *syncRun) savePending(acc ynab.Account, bookings []ynab.SaveTransaction,
 	}
 	for _, e := range existing {
 		pd.Before = append(pd.Before, e.ID)
+		if isReserved(e) {
+			if pd.Reserved == nil {
+				pd.Reserved = map[string]reservedHold{}
+			}
+			pd.Reserved[e.ID] = reservedHold{CategoryID: str(e.CategoryID), Parts: splitParts(e)}
+		}
 	}
 	data, err := json.Marshal(pd)
 	if err != nil {
@@ -163,6 +179,31 @@ func (r *syncRun) finishPending(acc ynab.Account) error {
 			continue
 		}
 		imported = true
+		// Matched to a reservation sync entered: spending in the
+		// reservation's category.
+		hold, reserved := pd.Reserved[t.ID]
+		if !reserved && t.MatchedTransactionID != nil {
+			hold, reserved = pd.Reserved[*t.MatchedTransactionID]
+		}
+		if reserved {
+			booked[t.ID] = true
+			if t.MatchedTransactionID != nil {
+				booked[*t.MatchedTransactionID] = true
+			}
+			parts := hold.Parts
+			if len(parts) == 0 {
+				cat := hold.CategoryID
+				if cat == "" {
+					cat = str(t.CategoryID)
+				}
+				parts = []spendPart{{Amount: t.Amount, CategoryID: cat}}
+			}
+			for _, p := range parts {
+				spends = append(spends, spend{Date: t.Date, Amount: p.Amount, Payees: pd.Names[*t.ImportID],
+					Memo: str(t.Memo), CategoryID: p.CategoryID})
+			}
+			continue
+		}
 		if before[t.ID] || t.MatchedTransactionID != nil {
 			booked[t.ID] = true
 			if t.MatchedTransactionID != nil {
