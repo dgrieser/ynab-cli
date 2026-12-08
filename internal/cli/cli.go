@@ -139,7 +139,7 @@ func Root() *cobra.Command {
 // Execute runs the command line and returns the exit code.
 func Execute() int {
 	root := Root()
-	root.SetArgs(cobrax.JoinSpacedBoolValues(root, os.Args[1:]))
+	root.SetArgs(passNegativeNumbers(root, cobrax.JoinSpacedBoolValues(root, os.Args[1:])))
 	err := root.Execute()
 	if err == nil || errors.Is(err, ynab.ErrDryRun) {
 		return 0

@@ -192,7 +192,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/payees"):
 		data = `{"payees":[{"id":"` + reweID + `","name":"REWE","categorization":"history"}],"server_knowledge":1}`
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/transactions"):
-		data = `{"transactions":[{"id":"t1","date":"2026-12-01","amount":-12500,"amount_formatted":"-12,50 €",
+		data = `{"transactions":[{"id":"t1","date":"2026-11-10","amount":-12500,"amount_formatted":"-12,50 €",
 			"cleared":"cleared","approved":false,"account_id":"` + checkingID + `","account_name":"Checking",
 			"payee_name":"REWE","category_name":"Split","subtransactions":[
 			{"id":"s1","transaction_id":"t1","amount":-10000,"category_name":"Groceries"},
@@ -690,5 +690,30 @@ func TestSyncFetcherFails(t *testing.T) {
 	_, err := run(t, &fakeAPI{t: t}, "tx", "sync", "--fetcher", fetcher)
 	if err == nil || !strings.Contains(err.Error(), "exit status 1") {
 		t.Errorf("err = %v, want the failure of the fetcher", err)
+	}
+}
+
+func TestPassNegativeNumbers(t *testing.T) {
+	root := Root()
+	for _, c := range []struct{ in, want []string }{
+		{[]string{"categories", "assign", "Lily", "-1259.57"}, []string{"categories", "assign", "--", "Lily", "-1259.57"}},
+		{[]string{"-p", "Plan", "categories", "assign", "Lily", "-5", "--month", "next"},
+			[]string{"-p", "Plan", "categories", "assign", "--month", "next", "--", "Lily", "-5"}},
+		{[]string{"tx", "create", "--amount", "-12.50", "--account", "Konto"}, nil},
+		{[]string{"categories", "assign", "--", "Lily", "-5"}, nil},
+		{[]string{"categories", "assign", "Lily", "5"}, nil},
+	} {
+		want := c.want
+		if want == nil {
+			want = c.in
+		}
+		if got := passNegativeNumbers(root, c.in); strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%q = %q, want %q", c.in, got, want)
+		}
+	}
+	api := &fakeAPI{t: t}
+	out, _ := run(t, api, passNegativeNumbers(Root(), []string{"--dry-run", "categories", "assign", "groc", "-4,50"})...)
+	if !strings.Contains(out, `"budgeted": -4500`) {
+		t.Errorf("output:\n%s", out)
 	}
 }

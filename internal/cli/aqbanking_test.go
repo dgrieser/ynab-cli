@@ -259,18 +259,18 @@ func TestSyncAqbankingFails(t *testing.T) {
 func TestPairImportsAcrossFetchers(t *testing.T) {
 	tx := ynab.SaveTransaction{ImportID: ynab.Value("AQB:-900:2026-12-01:abc:1"), Date: new("2026-12-01"), Amount: new(int64(-900))}
 	fts := ynab.TransactionDetail{ID: "e1", Date: "2026-12-01", Amount: -900, ImportID: new("FTS:-900:2026-12-01:def:1")}
-	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{fts}, 5, aqbankingPrefix); got[0] != 0 {
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{fts}, 5, aqbankingPrefix, nil); got[0] != 0 {
 		t.Errorf("a booking of AqBanking did not pair with the one ynab-fints imported: %v", got)
 	}
 	aqb := fts
 	aqb.ImportID = new("AQB:-900:2026-12-01:def:1")
-	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{aqb}, 5, aqbankingPrefix); got[0] != -1 {
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{aqb}, 5, aqbankingPrefix, nil); got[0] != -1 {
 		t.Errorf("a booking paired with another booking of the same fetcher: %v", got)
 	}
 	// Entered by hand and matched to an import of YNAB's bank link, which
 	// the API leaves out: YNAB would not match the booking to it again.
 	matched := ynab.TransactionDetail{ID: "e2", Date: "2026-12-02", Amount: -900, MatchedTransactionID: new("hidden")}
-	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{matched}, 5, aqbankingPrefix); got[0] != 0 {
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{matched}, 5, aqbankingPrefix, nil); got[0] != 0 {
 		t.Errorf("a booking did not pair with a transaction matched to YNAB's import: %v", got)
 	}
 	// Where the import is listed too, the pair is one booking.
@@ -278,13 +278,33 @@ func TestPairImportsAcrossFetchers(t *testing.T) {
 		MatchedTransactionID: new("e2")}
 	twin := tx
 	twin.ImportID = ynab.Value("AQB:-900:2026-12-01:abc:2")
-	if got := pairImports([]ynab.SaveTransaction{tx, twin}, []ynab.TransactionDetail{matched, imported}, 5, aqbankingPrefix); got[0] < 0 || got[1] != -1 {
+	if got := pairImports([]ynab.SaveTransaction{tx, twin}, []ynab.TransactionDetail{matched, imported}, 5, aqbankingPrefix, nil); got[0] < 0 || got[1] != -1 {
 		t.Errorf("a matched pair held two bookings: %v", got)
 	}
 	// Entered by hand and not matched: YNAB matches the import itself.
 	manual := ynab.TransactionDetail{ID: "e3", Date: "2026-12-01", Amount: -900}
-	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{manual}, 5, aqbankingPrefix); got[0] != -1 {
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{manual}, 5, aqbankingPrefix, nil); got[0] != -1 {
 		t.Errorf("a booking paired with a transaction YNAB matches itself: %v", got)
+	}
+	// Entered by hand and cleared by the user: it is the booking.
+	cleared := manual
+	cleared.Cleared = "cleared"
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{cleared}, 5, aqbankingPrefix, nil); got[0] != 0 {
+		t.Errorf("a booking did not pair with a transaction entered by hand and cleared: %v", got)
+	}
+	// Once it holds a booking, it holds no other of the same amount.
+	held := map[string][]string{"e3": {"AQB:-900:2026-11-29:xyz:1"}}
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{cleared}, 5, aqbankingPrefix, held); got[0] != -1 {
+		t.Errorf("a booking paired with a transaction holding another one: %v", got)
+	}
+	held["e3"] = []string{"FTS:-900:2026-12-01:def:1"}
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{cleared}, 5, aqbankingPrefix, held); got[0] != 0 {
+		t.Errorf("a booking did not pair with a transaction holding it for another fetcher: %v", got)
+	}
+	imp, _ := tx.ImportID.Get()
+	held["e3"] = withHeld(held["e3"], imp)
+	if got := pairImports([]ynab.SaveTransaction{tx}, []ynab.TransactionDetail{cleared}, 0, aqbankingPrefix, held); got[0] != 0 {
+		t.Errorf("a booking did not pair with the transaction holding it: %v", got)
 	}
 }
 

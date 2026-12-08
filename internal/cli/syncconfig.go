@@ -42,6 +42,8 @@ type syncSettings struct {
 	Planned   plannedSettings  `yaml:"planned"`
 	Estimates estimateSettings `yaml:"estimates"`
 	Cards     cardSettings     `yaml:"cards"`
+	// Reservations tells what to do with what the bank has only reserved.
+	Reservations reservationSettings `yaml:"reservations"`
 
 	// Accounts holds settings of single accounts, by the name of the YNAB
 	// account: any of the settings above but fetcher and aqbanking.
@@ -126,6 +128,19 @@ type cardSettings struct {
 	// UnbilledToNext counts bookings the bank has not billed yet for the
 	// next statement.
 	UnbilledToNext bool `yaml:"unbilled_to_next"`
+	// PaymentOffsetDays is how many days after a statement the bank takes
+	// its payment: sync moves the planned payment of a statement there, or
+	// to the next working day; 0 leaves its date as it is.
+	PaymentOffsetDays int `yaml:"payment_offset_days"`
+}
+
+type reservationSettings struct {
+	// Enabled enters what the bank has only reserved as uncleared
+	// transactions; without it, reservations are left out.
+	Enabled bool `yaml:"enabled"`
+	// Memo starts the memo of those transactions: sync knows its own by
+	// it. Transactions entered with another memo are not known any more.
+	Memo string `yaml:"memo"`
 }
 
 func defaultSyncSettings() syncSettings {
@@ -141,7 +156,8 @@ func defaultSyncSettings() syncSettings {
 		Estimates: estimateSettings{Enabled: true, Flag: "orange",
 			MemoWords: []string{"schätzung", "schaetzung", "platzhalter", "estimate"},
 			Days:      5, ByPayee: true, ByCategory: true, DeleteWhenOver: true, SettleDays: 3},
-		Cards: cardSettings{StatementDay: 10, PaymentDays: 25, SettlePayments: true, UnbilledToNext: true},
+		Cards:        cardSettings{StatementDay: 10, PaymentDays: 25, SettlePayments: true, UnbilledToNext: true},
+		Reservations: reservationSettings{Enabled: true, Memo: "Vorgemerkt: "},
 	}
 }
 
@@ -234,10 +250,17 @@ func (s syncSettings) check() error {
 		"ynab_match_days": s.YNABMatchDays, "planned.tolerance": s.Planned.Tolerance,
 		"planned.payment_tolerance": s.Planned.PaymentTolerance, "estimates.days": s.Estimates.Days,
 		"estimates.settle_days": s.Estimates.SettleDays, "payees.min_word_length": s.Payees.MinWordLength,
-		"memo.reference_length": s.Memo.ReferenceLength, "memo.tolerance": s.Memo.Tolerance} {
+		"memo.reference_length": s.Memo.ReferenceLength, "memo.tolerance": s.Memo.Tolerance,
+		"cards.payment_offset_days": s.Cards.PaymentOffsetDays} {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf("%s must not be negative", name))
 		}
+	}
+	if s.Reservations.Enabled && strings.TrimSpace(s.Reservations.Memo) == "" {
+		errs = append(errs, errors.New("reservations.memo must not be empty"))
+	}
+	if s.Cards.PaymentOffsetDays > s.Cards.PaymentDays {
+		errs = append(errs, errors.New("cards.payment_offset_days must not be more than cards.payment_days"))
 	}
 	if s.Cards.PaymentDays < 1 {
 		errs = append(errs, errors.New("cards.payment_days must be positive"))

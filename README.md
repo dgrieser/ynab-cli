@@ -167,9 +167,12 @@ Kreditwirtschaft. Set `fetcher: ynab-fints` to use it.
 already holds: those an earlier sync imported, and those with a transaction
 from the bank link or `import-csv` with the same amount and a date at most
 `match_days` apart, a transaction entered by hand and matched to an import of
-the bank link included. Card purchases the bank has only reserved so far
+the bank link included. A transaction entered by hand and cleared holds the
+booking too: sync keeps which one in `~/.local/state/ynab-cli`, so it holds
+no other. Card purchases the bank has only reserved so far
 ("Vorgemerkt") are entered uncleared, without import id, with a memo starting
-`Vorgemerkt:`, unless a transaction of that amount is entered already. Once
+`Vorgemerkt:` (`reservations.memo`; `reservations.enabled: false` leaves them
+out), unless a transaction of that amount is entered already. Once
 the bank books one, YNAB matches the booking to it, and its category stays; a
 reservation the bank drops is deleted. It imports the rest the way `import-csv`
 does. Do not sync an account that YNAB itself links to the bank: unlink it in
@@ -263,6 +266,10 @@ cards:
   payment_days: 25      # how long after a statement its payment may be planned
   settle_payments: true # set the planned payments to what the card owes
   unbilled_to_next: true
+  payment_offset_days: 0 # move scheduled payments to this many days after the statement; 0 leaves them
+reservations:
+  enabled: true         # enter what the bank has only reserved, uncleared
+  memo: "Vorgemerkt: "  # starts their memo: sync knows its own by it
 accounts: {}
 ```
 

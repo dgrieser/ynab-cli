@@ -214,11 +214,14 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	if err := r.finishPending(acc); err != nil {
 		return nil, err
 	}
-	// What the bank has only reserved is entered apart, without import id.
+	// What the bank has only reserved is entered apart, without import id,
+	// or left out.
 	var reserved, bookings []bankcsv.Booking
 	for _, b := range fa.Bookings {
 		if b.Reserved {
-			reserved = append(reserved, b)
+			if o.Reservations.Enabled {
+				reserved = append(reserved, b)
+			}
 		} else {
 			bookings = append(bookings, b)
 		}
@@ -275,11 +278,69 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		}
 	}
-	pairs := pairImports(all, existing, o.MatchDays, r.prefix)
+	held, err := r.loadHeld(acc)
+	if err != nil {
+		return nil, err
+	}
+	// A transaction that holds a fetched booking and is older than those
+	// asked for, as its date was changed since, holds it all the same.
+	listed := map[string]bool{}
+	for _, e := range existing {
+		listed[e.ID] = true
+	}
+	fetched := map[string]bool{}
+	for _, tx := range all {
+		id, _ := tx.ImportID.Get()
+		fetched[id] = true
+	}
+	for id, ids := range held {
+		if listed[id] || !fetched[heldBy(ids, r.prefix)] {
+			continue
+		}
+		got, err := r.c.GetTransaction(a.ctx, r.plan, id)
+		if ynab.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if handCleared(got.Transaction) && got.Transaction.AccountID == acc.ID {
+			existing = append(existing, got.Transaction)
+		}
+	}
+	pairs := pairImports(all, existing, o.MatchDays, r.prefix, held)
+	// held as this run leaves it: but for those listed and no longer
+	// entered by hand and cleared, and with the pairs made now. One not
+	// listed may be older than the transactions asked for.
+	keep := map[string][]string{}
+	for id, ids := range held {
+		keep[id] = ids
+	}
+	for _, e := range existing {
+		if !handCleared(e) {
+			delete(keep, e.ID)
+		}
+	}
+	for n, i := range pairs {
+		if i >= 0 && handCleared(existing[i]) {
+			imp, _ := all[n].ImportID.Get()
+			keep[existing[i].ID] = withHeld(keep[existing[i].ID], imp)
+		}
+	}
+	if !a.dryRun {
+		if err := r.saveHeld(acc, keep); err != nil {
+			return nil, err
+		}
+	}
 	var fresh []ynab.SaveTransaction
+	// paired are the transactions that hold a booking already: none of
+	// them holds a reservation too.
+	paired := map[string]bool{}
 	for n, i := range pairs {
 		if i < 0 {
 			fresh = append(fresh, all[n])
+		} else {
+			paired[existing[i].ID] = true
 		}
 	}
 	// Bookings the bank has not billed yet, by import id, and the
@@ -319,6 +380,23 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			if unbilled[e.ID] {
 				unbilled[p.ID] = true
 			}
+		}
+	}
+	// A transaction entered by hand and cleared that holds a booking counts
+	// on the date of the booking, as a matched pair does; the import id
+	// tells it where the booking is no longer fetched.
+	for id, ids := range keep {
+		p, ok := local[id]
+		if !ok || !handCleared(p) || len(ids) == 0 {
+			continue
+		}
+		imp := heldBy(ids, r.prefix)
+		if imp == "" {
+			imp = ids[0]
+		}
+		if parts := strings.Split(imp, ":"); len(parts) > 2 && isDate(parts[2]) {
+			p.Date = parts[2]
+			local[id] = p
 		}
 	}
 	balance := acc.Balance + r.shifted[acc.ID]
@@ -383,7 +461,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	reservedCat := map[string]string{}
 	reservedSplit := map[string][]spendPart{} // of a reservation split into categories, its parts
 	for _, e := range existing {
-		if isReserved(e) {
+		if isReserved(e, r.reservedMemo()) {
 			reservedIDs[e.ID] = true
 			if c := str(e.CategoryID); c != "" {
 				reservedCat[e.ID] = c
@@ -638,7 +716,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		}
 		return current[i].ID < current[j].ID
 	})
-	resv, err := r.syncReserved(acc, reserved, fa.Reservations, current, rules, func(id string) bool { return r.bookedNow[id] })
+	resv, err := r.syncReserved(acc, reserved, fa.Reservations, current, rules, func(id string) bool { return r.bookedNow[id] || paired[id] || len(keep[id]) > 0 })
 	if err != nil {
 		return nil, err
 	}
@@ -771,12 +849,16 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 			if s.AccountID != acc.ID {
 				want = -owed // planned from the paying account
 			}
-			if s.Amount == want {
+			date := s.DateNext
+			if d := r.paymentDate(end); d != "" && d != date && d > max(r.f.Until, now().Format(time.DateOnly)) {
+				date = d // a scheduled transaction lies ahead
+			}
+			if s.Amount == want && date == s.DateNext {
 				continue
 			}
 			body := ynab.ScheduledTransactionWrapper{ScheduledTransaction: ynab.SaveScheduledTransaction{
 				AccountID:  s.AccountID,
-				Date:       s.DateNext,
+				Date:       date,
 				Amount:     new(want),
 				PayeeID:    ynab.FromPtr(s.PayeeID),
 				CategoryID: ynab.FromPtr(s.CategoryID),
@@ -790,11 +872,46 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 			}); err != nil {
 				return err
 			}
-			r.note(s.AccountName, s.DateNext, str(s.PayeeName), what+" "+end+" (scheduled)", s.Amount, want)
-			s.Amount = want
+			change := what + " " + end + " (scheduled)"
+			if date != s.DateNext {
+				change += ", moved from " + s.DateNext
+			}
+			r.note(s.AccountName, date, str(s.PayeeName), change, s.Amount, want)
+			s.Amount, s.DateNext = want, date
 		}
 	}
 	return nil
+}
+
+// paymentDate is the day the bank takes the payment of the statement of end:
+// cards.payment_offset_days after it, or the next working day, or the one
+// before where the next could lie past cards.payment_days; "" where the
+// offset is 0.
+func (r *syncRun) paymentDate(end string) string {
+	n := r.o.Cards.PaymentOffsetDays
+	if n == 0 {
+		return ""
+	}
+	d, err := time.Parse(time.DateOnly, addDays(end, n))
+	if err != nil {
+		return ""
+	}
+	shift := func(step int) time.Time {
+		w := d
+		for w.Weekday() == time.Saturday || w.Weekday() == time.Sunday {
+			w = w.AddDate(0, 0, step)
+		}
+		return w
+	}
+	if w := shift(1).Format(time.DateOnly); w <= addDays(end, r.o.Cards.PaymentDays) {
+		return w
+	}
+	// the working day before: after the window, sync would no longer find
+	// it; none where that is not after the statement either
+	if w := shift(-1).Format(time.DateOnly); w > end {
+		return w
+	}
+	return ""
 }
 
 // dropPayment deletes a planned payment.

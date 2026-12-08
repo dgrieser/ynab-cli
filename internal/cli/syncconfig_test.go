@@ -65,7 +65,8 @@ accounts:
 		t.Errorf("missing named file: no error")
 	}
 	for _, bad := range []string{"match_dayz: 3", "cards:\n  statement_day: 32", "accounts:\n  X:\n    fetcher: foo",
-		"payees:\n  aliases:\n    Kindergeld: ['(']", "accounts:\n  X:\n    planned:\n      tolerence: 3"} {
+		"payees:\n  aliases:\n    Kindergeld: ['(']", "accounts:\n  X:\n    planned:\n      tolerence: 3",
+		"reservations:\n  memo: ' '", "cards:\n  payment_offset_days: -1", "cards:\n  payment_offset_days: 30"} {
 		if _, err := loadSyncSettings(writeConfig(t, bad), true); err == nil {
 			t.Errorf("%q: no error", bad)
 		}

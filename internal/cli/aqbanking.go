@@ -411,22 +411,29 @@ func (q *aqbanking) fetch(ctx context.Context, since string) (fetched, error) {
 		args := append([]string{"request", "--transactions", "--ignoreUnsupported",
 			"--fromdate=" + day.Format("20060102"), "--ctxfile=" + ctxFile}, r.selector)
 		req := q.command(ctx, args...)
-		req.Stdin, req.Stdout, req.Stderr = os.Stdin, q.stderr, q.stderr
-		if err := req.Run(); err != nil {
+		// Its log lines are left out; shown where the request fails.
+		logs := &aqLogFilter{out: q.stderr}
+		req.Stdin, req.Stdout, req.Stderr = os.Stdin, logs, logs
+		err := req.Run()
+		_ = logs.Flush()
+		if err != nil {
 			if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 				return f, q.failed(err, nil)
 			}
+			_, _ = q.stderr.Write(logs.dropped.Bytes())
 			return f, fmt.Errorf("%s request: %w; nothing imported", q.s.Command, err)
 		}
 		// AqBanking exits without error where the bank refused a job:
 		// an account it answered for has an entry in the context.
 		data, err := os.ReadFile(ctxFile)
 		if err != nil {
+			_, _ = q.stderr.Write(logs.dropped.Bytes())
 			return f, fmt.Errorf("%s request wrote no bookings: %w", q.s.Command, err)
 		}
 		answered := aqAnswered(data)
 		for _, a := range r.accounts {
 			if !answered[a.UniqueID] {
+				_, _ = q.stderr.Write(logs.dropped.Bytes())
 				return f, fmt.Errorf("the bank sent no bookings of %s (see what AqBanking said above); nothing imported", a.ID())
 			}
 		}

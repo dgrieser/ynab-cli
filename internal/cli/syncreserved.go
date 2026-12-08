@@ -10,14 +10,21 @@ import (
 )
 
 // reservedMemo starts the memo of a transaction sync entered for a card
-// booking the bank has only reserved so far (vorgemerkt).
-const reservedMemo = "Vorgemerkt: "
+// booking the bank has only reserved so far (vorgemerkt); "" where
+// reservations are left out.
+func (r *syncRun) reservedMemo() string {
+	if !r.o.Reservations.Enabled {
+		return ""
+	}
+	return r.o.Reservations.Memo
+}
 
-// isReserved tells whether sync entered e for a reservation of the bank, and
-// it is not booked yet; split into categories or not.
-func isReserved(e ynab.TransactionDetail) bool {
-	return !e.Deleted && e.ImportID == nil && e.MatchedTransactionID == nil && e.Cleared == "uncleared" &&
-		strings.HasPrefix(str(e.Memo), reservedMemo)
+// isReserved tells whether sync entered e for a reservation of the bank, its
+// memo starting with memo, and it is not booked yet; split into categories or
+// not.
+func isReserved(e ynab.TransactionDetail, memo string) bool {
+	return memo != "" && !e.Deleted && e.ImportID == nil && e.MatchedTransactionID == nil &&
+		e.Cleared == "uncleared" && strings.HasPrefix(str(e.Memo), memo)
 }
 
 // reservedResult is what syncReserved did: the transactions it entered,
@@ -38,6 +45,8 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 	existing []ynab.TransactionDetail, rules []aliasRule, taken func(string) bool) (reservedResult, error) {
 	var res reservedResult
 	o, m := r.o, r.m
+	memo := r.reservedMemo()
+	reservedBy := func(e ynab.TransactionDetail) bool { return isReserved(e, memo) }
 	sort.SliceStable(reserved, func(i, j int) bool { return reserved[i].Date < reserved[j].Date })
 	used := map[string]bool{}
 	find := func(b bankcsv.Booking, ok func(ynab.TransactionDetail) bool, days int) *ynab.TransactionDetail {
@@ -50,18 +59,23 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 	}
 	var create []ynab.SaveTransaction
 	for _, b := range reserved {
-		if e := find(b, isReserved, o.MatchDays); e != nil {
+		if e := find(b, reservedBy, o.MatchDays); e != nil {
 			used[e.ID] = true
 			res.kept = append(res.kept, *e)
 			continue
 		}
-		// Entered by hand, split or not: YNAB matches the booking to that.
-		// An estimate stands for spending to come, not for this purchase.
+		// Entered by hand, split or not: YNAB matches the booking to that
+		// where it is uncleared, and sync pairs it where it is cleared. An
+		// estimate stands for spending to come, not for this purchase.
 		held := func(e ynab.TransactionDetail) bool {
 			return !e.Deleted && e.ImportID == nil && e.MatchedTransactionID == nil && e.Cleared == "uncleared" &&
 				!m.isEstimate(e)
 		}
-		if e := find(b, held, o.YNABMatchDays); e != nil {
+		e := find(b, held, o.YNABMatchDays)
+		if e == nil {
+			e = find(b, handCleared, o.MatchDays)
+		}
+		if e != nil {
 			used[e.ID] = true
 			res.kept = append(res.kept, *e)
 			continue
@@ -72,7 +86,7 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 		tx := importTransaction(acc.ID, "", b, o.Approved, r.payees)
 		tx.ImportID = ynab.Nullable[string]{}
 		tx.Cleared = new("uncleared")
-		tx.Memo = ynab.Value(bankcsv.Truncate(reservedMemo+b.Memo, maxMemo))
+		tx.Memo = ynab.Value(bankcsv.Truncate(memo+b.Memo, maxMemo))
 		if payee := aliasFor(rules, b.Payee); payee != "" {
 			tx = withPayee(tx, payee, r.payees)
 		}
@@ -104,7 +118,7 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 		}
 	}
 	for _, e := range existing {
-		if !complete || !isReserved(e) || used[e.ID] || taken(e.ID) || e.Date < max(r.f.Since, r.from) ||
+		if !complete || !isReserved(e, memo) || used[e.ID] || taken(e.ID) || e.Date < max(r.f.Since, r.from) ||
 			(r.f.Until != "" && e.Date > r.f.Until) {
 			continue
 		}

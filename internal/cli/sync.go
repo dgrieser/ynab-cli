@@ -76,16 +76,18 @@ maps the accounts.
 
 A booking YNAB holds already is left out: one an earlier sync imported, or
 one with a transaction from the bank link or import-csv with the same amount
-and a date at most match_days apart. The others are imported as import-csv
+and a date at most match_days apart; a transaction entered by hand and
+cleared holds one too. The others are imported as import-csv
 does: YNAB matches them to transactions entered by hand or from a schedule
 of the same amount. The bookings are cleared, and left for review unless
 approved.
 
 A card purchase the bank has only reserved ("Vorgemerkt") is entered
-uncleared, without import id and with a memo starting "Vorgemerkt: ",
-unless a transaction of its amount is entered already: YNAB matches the
-booking to it once the bank books it. One the bank no longer reserves and no
-booking took is deleted.
+uncleared, without import id and with a memo starting with reservations.memo
+("Vorgemerkt: "), unless a transaction of its amount is entered already:
+YNAB matches the booking to it once the bank books it. One the bank no longer
+reserves and no booking took is deleted. With reservations.enabled false,
+reservations are left out.
 
 What was planned in YNAB is brought in line with what the bank booked:
 
@@ -114,6 +116,9 @@ What was planned in YNAB is brought in line with what the bank booked:
                          statement period: an estimate while it runs, the
                          amount due once it is over. Statements close on the
                          days the bank names, or on cards.statement_day.
+                         With cards.payment_offset_days, a scheduled payment
+                         moves to that many days after the statement, or the
+                         working day after.
 
 The settings come from the file sync.yaml in the configuration directory
 (~/.config/ynab-cli), or from --config or $YNAB_SYNC_CONFIG. Its section
@@ -282,7 +287,7 @@ func runFetcher(ctx context.Context, fetcher, since string) (out []byte, partial
 // txs.
 func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int, prefix string) []ynab.SaveTransaction {
 	var out []ynab.SaveTransaction
-	for n, i := range pairImports(txs, existing, days, prefix) {
+	for n, i := range pairImports(txs, existing, days, prefix, nil) {
 		if i < 0 {
 			out = append(out, txs[n])
 		}
@@ -292,8 +297,11 @@ func unimported(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, d
 
 // pairImports gives for each of txs the index of the transaction of
 // existing that holds it, as unimported tells, or -1. prefix starts the import
-// ids of txs.
-func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int, prefix string) []int {
+// ids of txs. held are the import ids of the bookings transactions entered by
+// hand and cleared hold, by transaction id and one for each fetcher: each
+// holds that booking only.
+func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, days int, prefix string,
+	held map[string][]string) []int {
 	pair := make([]int, len(txs))
 	for n := range pair {
 		pair[n] = -1
@@ -305,6 +313,15 @@ func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, 
 	for i, e := range existing {
 		if e.ImportID != nil && !e.Deleted {
 			byID[*e.ImportID] = i
+		}
+	}
+	for i, e := range existing {
+		if handCleared(e) {
+			for _, id := range held[e.ID] {
+				if _, ok := byID[id]; !ok {
+					byID[id] = i
+				}
+			}
 		}
 	}
 	known := make([]bool, len(txs))
@@ -347,6 +364,11 @@ func pairImports(txs []ynab.SaveTransaction, existing []ynab.TransactionDetail, 
 			// Entered by hand and matched to an import of the bank link
 			// of YNAB, which the API does not list: it holds a booking
 			// as well. YNAB does not match an import to it again.
+			free = append(free, i)
+		case handCleared(e) && heldBy(held[e.ID], prefix) == "":
+			// Entered by hand and cleared: the user saw it booked already.
+			// One that holds a booking of this fetcher holds no other; one
+			// that holds a booking of another fetcher may hold it again.
 			free = append(free, i)
 		}
 	}

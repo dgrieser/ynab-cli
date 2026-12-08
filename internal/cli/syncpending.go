@@ -91,7 +91,7 @@ func (r *syncRun) savePending(acc ynab.Account, bookings []ynab.SaveTransaction,
 	}
 	for _, e := range existing {
 		pd.Before = append(pd.Before, e.ID)
-		if isReserved(e) {
+		if isReserved(e, r.reservedMemo()) {
 			if pd.Reserved == nil {
 				pd.Reserved = map[string]reservedHold{}
 			}
@@ -102,27 +102,7 @@ func (r *syncRun) savePending(acc ynab.Account, bookings []ynab.SaveTransaction,
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	// Written whole or not at all: a run stopped while writing leaves the
-	// file of before.
-	f, err := os.CreateTemp(filepath.Dir(path), ".sync-pending-*")
-	if err != nil {
-		return fmt.Errorf("keep the changes to the estimates: %w", err)
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
+	if err := writeFileAtomic(path, data, 0o600); err != nil {
 		return fmt.Errorf("keep the changes to the estimates: %w", err)
 	}
 	return nil

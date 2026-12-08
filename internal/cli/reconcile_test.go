@@ -233,6 +233,39 @@ func TestSyncCard(t *testing.T) {
 			t.Errorf("output lacks %s:\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "moved from") {
+		t.Errorf("payment moved without cards.payment_offset_days:\n%s", out)
+	}
+	// The bank takes the payment 5 days after the statement: on the 15th,
+	// a Tuesday.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "cards:\n  payment_offset_days: 5\n"))
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	for _, want := range []string{`"date": "2026-12-15"`, "moved from 2026-12-17"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %s:\n%s", want, out)
+		}
+	}
+	// On a Saturday, it moves to the Monday after.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "cards:\n  payment_offset_days: 9\n"))
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) || !strings.Contains(out, `"date": "2026-12-21"`) {
+		t.Errorf("err = %v, output lacks the Monday:\n%s", err, out)
+	}
+	// A Sunday with the Monday still within cards.payment_days: the Monday.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "cards:\n  payment_offset_days: 10\n  payment_days: 11\n"))
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) || !strings.Contains(out, `"date": "2026-12-21"`) {
+		t.Errorf("err = %v, output lacks the Monday:\n%s", err, out)
+	}
+	// Where the Monday lies past cards.payment_days, the Friday before.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "cards:\n  payment_offset_days: 9\n  payment_days: 10\n"))
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) || !strings.Contains(out, `"date": "2026-12-18"`) {
+		t.Errorf("err = %v, output lacks the Friday:\n%s", err, out)
+	}
 }
 
 func TestScheduledBy(t *testing.T) {
@@ -451,7 +484,10 @@ func TestSyncReserved(t *testing.T) {
 			{"date":"2026-12-06","amount":-30000,"payee":"Kaufland","memo":"Kaufland, Luebbecke","reserved":true},
 			{"date":"2026-12-05","amount":-12000,"payee":"Rossmann","memo":"Rossmann, Luebbecke","reserved":true},
 			{"date":"2026-12-04","amount":-7000,"payee":"Baecker","memo":"Baecker, Luebbecke","reserved":true},
-			{"date":"2026-12-04","amount":-4500,"payee":"Apotheke","memo":"Apotheke, Luebbecke"}]}]}`
+			{"date":"2026-12-07","amount":-1114,"payee":"Kaufland","memo":"Kaufland, Luebbecke","reserved":true},
+			{"date":"2026-12-04","amount":-4500,"payee":"Apotheke","memo":"Apotheke, Luebbecke"},
+			{"date":"2026-12-08","amount":-2000,"payee":"Bistro","memo":"Bistro, Luebbecke"},
+			{"date":"2026-12-09","amount":-2000,"payee":"Bistro","memo":"Bistro, Luebbecke","reserved":true}]}]}`
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -467,6 +503,8 @@ func TestSyncReserved(t *testing.T) {
 				tx("old", "2026-11-20", -8000, "Vorgemerkt: Picnic"),
 				tx("taken", "2026-12-02", -4500, "Vorgemerkt: Apotheke, Luebbecke"),
 				tx("hand", "2026-12-04", -7000, "Brötchen"),
+				strings.Replace(tx("cleared", "2026-12-07", -1114, ""), `"uncleared"`, `"cleared"`, 1),
+				strings.Replace(tx("bistro", "2026-12-08", -2000, ""), `"uncleared"`, `"cleared"`, 1),
 				tx("later", "2026-12-14", -6000, "Vorgemerkt: after the fetch"),
 			}, ",") + `],"server_knowledge":1}`, true
 		}
@@ -479,14 +517,14 @@ func TestSyncReserved(t *testing.T) {
 	if !errors.Is(err, ynab.ErrDryRun) {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
-	for _, want := range []string{`"memo": "Vorgemerkt: Kaufland, Luebbecke"`, `"cleared": "uncleared"`,
+	for _, want := range []string{`"memo": "Vorgemerkt: Kaufland, Luebbecke"`, `"memo": "Vorgemerkt: Bistro, Luebbecke"`, `"cleared": "uncleared"`,
 		"DELETE ", "/transactions/gone", "reservation the bank dropped", "reserved by the bank, entered uncleared"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %s:\n%s", want, out)
 		}
 	}
 	for _, unwanted := range []string{"/transactions/kept", "/transactions/old", "/transactions/taken", "/transactions/hand", "/transactions/later",
-		`"memo": "Vorgemerkt: Rossmann`, `"memo": "Vorgemerkt: Baecker`} {
+		"/transactions/cleared", "-1114", `"memo": "Vorgemerkt: Rossmann`, `"memo": "Vorgemerkt: Baecker`} {
 		if strings.Contains(out, unwanted) {
 			t.Errorf("output holds %s:\n%s", unwanted, out)
 		}
@@ -494,6 +532,31 @@ func TestSyncReserved(t *testing.T) {
 	if n := strings.Count(out, `"import_id"`); n != 1 {
 		t.Errorf("%d import ids, want only that of the booking:\n%s", n, out)
 	}
+	// Another memo: the reservations entered with the old one count as
+	// entered by hand, and are not deleted.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "reservations:\n  memo: 'Reserviert: '\n"))
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	for _, want := range []string{`"memo": "Reserviert: Kaufland, Luebbecke"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %s:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "DELETE ") {
+		t.Errorf("deleted a transaction of another memo:\n%s", out)
+	}
+	// Left out: nothing entered, nothing deleted.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "reservations:\n  enabled: false\n"))
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Vorgemerkt: Kaufland") || strings.Contains(out, "DELETE ") || strings.Count(out, `"import_id"`) != 1 {
+		t.Errorf("reservations not left out:\n%s", out)
+	}
+	t.Setenv("YNAB_SYNC_CONFIG", "")
 	// A fetch that does not list every reservation deletes none.
 	if err := os.WriteFile(path, []byte(strings.Replace(data, `"reservations":true,`, "", 1)), 0o600); err != nil {
 		t.Fatal(err)
