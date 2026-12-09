@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -78,7 +79,7 @@ func TestPairPlanned(t *testing.T) {
 		booking("2027-01-02", 518000),   // Kindergeld from the Familienkasse, known from before
 		booking("2026-12-17", -1745340), // the card payment
 		booking("2026-12-02", -20000),   // Lidl: uses up the estimate instead
-		booking("2026-12-07", -1065000), // rent as planned: YNAB matches it
+		booking("2026-12-07", -1065000), // rent as planned: same amount, whatever the payee
 	}
 	// Kindergeld: an earlier import of the Familienkasse was given the payee Kindergeld.
 	earlier := ynab.TransactionDetail{TransactionSummary: ynab.TransactionSummary{ID: "dec", Date: "2026-12-01",
@@ -86,32 +87,43 @@ func TestPairPlanned(t *testing.T) {
 		PayeeName: new("Kindergeld")}
 	names := [][]string{{"Stadtwerke Luebbecke"}, testRules.aliases([]ynab.TransactionDetail{earlier}, "Bundesagentur fuer Arbeit Familienkasse"),
 		{"Postbank"}, {"Lidl sagt Danke"}, {"Vermieter"}}
-	got := testRules.pairPlanned(bookings, names, existing, 5, false)
-	want := map[string]int64{"stw": -92500, "kg": 518000, "pay": -1745340}
+	got := testRules.pairPlanned(bookings, names, existing, 5, false, true)
+	want := map[string]int64{"stw": -92500, "kg": 518000, "pay": -1745340, "rent": -1065000}
 	if len(got) != len(want) {
 		t.Fatalf("pairs = %+v", got)
 	}
 	for _, adj := range got {
-		if want[adj.Tx.ID] != adj.Amount || adj.Date != *bookings[adj.Booking].Date {
-			t.Errorf("%s paired with %d on %s", adj.Tx.ID, adj.Amount, adj.Date)
+		if want[adj.Tx.ID] != adj.Amount || adj.Date != *bookings[adj.Booking].Date || adj.Exact != (adj.Tx.ID == "rent") {
+			t.Errorf("%s paired with %d on %s, exact %v", adj.Tx.ID, adj.Amount, adj.Date, adj.Exact)
 		}
+	}
+	// Without adjust, only the same amount pairs.
+	if got := testRules.pairPlanned(bookings, names, existing, 5, false, false); len(got) != 1 || got[0].Tx.ID != "rent" {
+		t.Errorf("without adjust: %+v", got)
+	}
+	// A split of the amount is booked as it is.
+	split := planned("sp", "2026-12-03", "Drogerie", -4000, "", "")
+	split.Subtransactions = []ynab.SubTransaction{{Amount: -3000}, {Amount: -1000}}
+	if got := testRules.pairPlanned([]ynab.SaveTransaction{booking("2026-12-04", -4000)}, [][]string{{"dm"}},
+		[]ynab.TransactionDetail{split}, 5, false, true); len(got) != 1 || !got[0].Exact {
+		t.Errorf("split: %+v", got)
 	}
 	// A close amount of another payee is not the same: no guess.
 	got = testRules.pairPlanned([]ynab.SaveTransaction{booking("2026-12-06", -62000)}, [][]string{{"Tankstelle"}},
-		[]ynab.TransactionDetail{planned("rest", "2026-12-05", "Restaurant", -65000, "", "")}, 5, false)
+		[]ynab.TransactionDetail{planned("rest", "2026-12-05", "Restaurant", -65000, "", "")}, 5, false, true)
 	if len(got) != 0 {
 		t.Errorf("guessed %+v", got)
 	}
 	// A card payment planned as an estimate takes a booking within half of
 	// it, not one far off.
 	got = testRules.pairPlanned([]ynab.SaveTransaction{booking("2026-12-17", -92500)}, [][]string{{"Stadtwerke"}},
-		[]ynab.TransactionDetail{transfer}, 5, false)
+		[]ynab.TransactionDetail{transfer}, 5, false, true)
 	if len(got) != 0 {
 		t.Errorf("paired the card payment with %+v", got)
 	}
 	// Same payee, but 40 % off: not the same.
 	got = testRules.pairPlanned([]ynab.SaveTransaction{booking("2026-12-16", -126000)}, [][]string{{"Stadtwerke"}},
-		[]ynab.TransactionDetail{planned("stw", "2026-12-16", "Stadtwerke", -90000, "", "")}, 5, false)
+		[]ynab.TransactionDetail{planned("stw", "2026-12-16", "Stadtwerke", -90000, "", "")}, 5, false, true)
 	if len(got) != 0 {
 		t.Errorf("paired %+v", got)
 	}
@@ -285,8 +297,8 @@ func TestPairPlannedReservesExact(t *testing.T) {
 	// 100 is booked as planned; 110 must not take its plan.
 	got := testRules.pairPlanned([]ynab.SaveTransaction{booking("2026-12-02", -110000), booking("2026-12-01", -100000)},
 		[][]string{{"Shop"}, {"Shop"}}, []ynab.TransactionDetail{planned("p", "2026-12-01", "Shop", -100000, "", "")},
-		5, false)
-	if len(got) != 0 {
+		5, false, true)
+	if len(got) != 1 || got[0].Booking != 1 || !got[0].Exact {
 		t.Errorf("paired %+v", got)
 	}
 	// On a card, the payment booked by the bank takes a planned transfer into
@@ -294,7 +306,7 @@ func TestPairPlannedReservesExact(t *testing.T) {
 	pay := planned("pay", "2026-12-17", "Transfer : Konto", 1735340, "", "")
 	pay.TransferAccountID = new("konto")
 	got = testRules.pairPlanned([]ynab.SaveTransaction{booking("2026-12-17", 1745340)}, [][]string{{"Zahlung erhalten"}},
-		[]ynab.TransactionDetail{pay}, 5, true)
+		[]ynab.TransactionDetail{pay}, 5, true, true)
 	if len(got) != 1 || got[0].Amount != 1745340 {
 		t.Errorf("card payment: %+v", got)
 	}
@@ -310,13 +322,20 @@ func TestSyncFinishesPending(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pending := `{"since":"2026-12-01","import_ids":["FTS:-60000:2026-12-05:abc:1","FTS:-40000:2026-12-05:def:1"],
-		"names":{"FTS:-60000:2026-12-05:abc:1":["Tankstelle"],"FTS:-40000:2026-12-05:def:1":["Lidl"]},
-		"before":["fuel","lidl"],"rules":{"flag":"orange","min_word_length":3,"by_payee":true,"by_category":true,"delete_when_over":true},
+	// Of the two bookings, only the one at the Tankstelle was entered, as
+	// the links tell.
+	pending := `{"spends":[
+		{"key":"FTS:-60000:2026-12-05:abc:1","spend":{"Date":"2026-12-05","Amount":-60000,"Payees":["Tankstelle"]}},
+		{"key":"FTS:-40000:2026-12-05:def:1","spend":{"Date":"2026-12-05","Amount":-40000,"Payees":["Lidl"]}}],
+		"rules":{"flag":"orange","min_word_length":3,"by_payee":true,"by_category":true,"delete_when_over":true},
 		"periods":{"until":"2026-12-06","days":5,"settle_days":3},
 		"estimates":[
 		{"id":"fuel","date":"2026-12-01","amount":-175000,"cleared":"uncleared","payee_name":"Tankstelle","flag_color":"orange","subtransactions":[]},
 		{"id":"lidl","date":"2026-12-01","amount":-55000,"cleared":"uncleared","payee_name":"Lidl","flag_color":"orange","subtransactions":[]}]}`
+	links := filepath.Join(state, appName, "sync-links-"+checkingID+".json")
+	if err := os.WriteFile(links, []byte(`{"b":["FTS:-60000:2026-12-05:abc:1"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(pending), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -325,14 +344,16 @@ func TestSyncFinishesPending(t *testing.T) {
 		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[]}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacy := false
 	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
 		switch {
 		case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
-			// the booking was imported
-			return `{"transactions":[{"id":"b","date":"2026-12-05","amount":-60000,"cleared":"cleared",
-				"import_id":"FTS:-60000:2026-12-05:abc:1","subtransactions":[]},
-				{"id":"c","date":"2026-12-05","amount":-40000,"cleared":"cleared",
-				"import_id":"FTS:-40000:2026-12-05:def:1","subtransactions":[]}]}`, true
+			if legacy {
+				// imported by an earlier version
+				return `{"transactions":[{"id":"b","date":"2026-12-05","amount":-60000,"cleared":"cleared",
+					"import_id":"FTS:-60000:2026-12-05:abc:1","subtransactions":[]}]}`, true
+			}
+			return `{"transactions":[{"id":"b","date":"2026-12-05","amount":-60000,"cleared":"cleared","subtransactions":[]}]}`, true
 		case method == "GET" && strings.HasSuffix(path, "/transactions/fuel"):
 			return `{"transaction":{"id":"fuel","date":"2026-12-01","amount":-175000,"cleared":"uncleared","payee_name":"Tankstelle","flag_color":"orange"}}`, true
 		case method == "GET" && strings.HasSuffix(path, "/transactions/lidl"):
@@ -353,6 +374,81 @@ func TestSyncFinishesPending(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("pending changes not removed: %v", err)
+	}
+	// Stopped before the links were kept, and a file of an earlier version
+	// that imported with import ids: the bookings are found in YNAB.
+	for n, file := range []string{
+		pending,
+		`{"import_ids":["FTS:-60000:2026-12-05:abc:1"],"names":{"FTS:-60000:2026-12-05:abc:1":["Tankstelle"]},
+		"rules":{"flag":"orange","min_word_length":3,"by_payee":true,"by_category":true,"delete_when_over":true},
+		"periods":{"until":"2026-12-06","days":5,"settle_days":3},
+		"estimates":[{"id":"fuel","date":"2026-12-01","amount":-175000,"cleared":"uncleared","payee_name":"Tankstelle","flag_color":"orange","subtransactions":[]}]}`,
+	} {
+		if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(links)
+		api.requests, legacy = nil, n == 1
+		if _, err := run(t, api, "tx", "sync", "--input", input); err != nil {
+			t.Fatal(err)
+		}
+		if len(api.requests) != 1 || api.requests[0] != "PATCH /plans/last-used/transactions" {
+			t.Errorf("requests = %v", api.requests)
+		}
+	} // The transaction was there before: not one entered.
+	if err := os.WriteFile(path, []byte(strings.Replace(pending, `"spends":[`, `"before":["b"],"spends":[`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api.requests, legacy = nil, false
+	if _, err := run(t, api, "tx", "sync", "--input", input); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.requests) != 0 {
+		t.Errorf("requests = %v", api.requests)
+	}
+}
+
+// TestSyncBookedTransfer: a transfer the other account booked already takes
+// a booking of its amount, keeping its date, but none of another amount:
+// another plan takes that.
+func TestSyncBookedTransfer(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	write := func(amount string) {
+		data := `{"since":"2026-12-01","until":"2026-12-10","accounts":[
+			{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-04","amount":` + amount + `,"payee":"Umbuchung","memo":""}]}]}`
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
+			return `{"transactions":[{"id":"tr","date":"2026-12-03","amount":50000,"cleared":"uncleared","payee_name":"Transfer : Savings",
+				"transfer_account_id":"` + savingsID + `","transfer_transaction_id":"other","subtransactions":[]},
+				{"id":"p2","date":"2026-12-04","amount":50000,"cleared":"uncleared","payee_name":"Umbuchung","subtransactions":[]}]}`, true
+		case method == "GET" && strings.HasSuffix(path, "/transactions/other"):
+			return `{"transaction":{"id":"other","date":"2026-12-03","amount":-50000,"cleared":"cleared"}}`, true
+		}
+		return "", false
+	}}
+	write("50000")
+	out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if !strings.Contains(out, `"id": "tr"`) || !strings.Contains(out, `"date": "2026-12-03"`) || strings.Contains(out, "POST ") {
+		t.Errorf("not booked on its date:\n%s", out)
+	}
+	write("52000")
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	// The other plan of its payee takes it.
+	if strings.Contains(out, `"id": "tr"`) || !strings.Contains(out, `"id": "p2"`) || !strings.Contains(out, `"amount": 52000`) {
+		t.Errorf("transfer adjusted, or the plan not:\n%s", out)
 	}
 }
 
@@ -430,7 +526,7 @@ func TestPairPlannedByMemo(t *testing.T) {
 	b := booking("2026-12-15", -61000)
 	b.Memo = ynab.Value("Abschlag Kundennr 20991234 Strom")
 	got := testRules.pairPlanned([]ynab.SaveTransaction{b}, [][]string{{"E.ON Energie Deutschland"}},
-		[]ynab.TransactionDetail{planned("strom", "2026-12-15", "Stromanbieter", -58000, "", "Kd 20991234")}, 5, false)
+		[]ynab.TransactionDetail{planned("strom", "2026-12-15", "Stromanbieter", -58000, "", "Kd 20991234")}, 5, false, true)
 	if len(got) != 1 || got[0].Tx.ID != "strom" || got[0].Amount != -61000 {
 		t.Errorf("got %+v", got)
 	}
@@ -457,18 +553,18 @@ func TestPairPlannedMemoTolerance(t *testing.T) {
 	b := booking("2027-01-17", -480000)
 	b.Memo = ynab.Value("ABRECHNUNG KREDITKARTE - XXXXXXXXXXXX9649 GRIESER")
 	names := [][]string{{"Postbank"}}
-	if got := testRules.pairPlanned([]ynab.SaveTransaction{b}, names, []ynab.TransactionDetail{pay}, 5, false); len(got) != 0 {
+	if got := testRules.pairPlanned([]ynab.SaveTransaction{b}, names, []ynab.TransactionDetail{pay}, 5, false, true); len(got) != 0 {
 		t.Errorf("paired beyond memo.tolerance: %+v", got)
 	}
 	far := testRules
 	far.MemoTolerance = 1000
-	got := far.pairPlanned([]ynab.SaveTransaction{b}, names, []ynab.TransactionDetail{pay}, 5, false)
+	got := far.pairPlanned([]ynab.SaveTransaction{b}, names, []ynab.TransactionDetail{pay}, 5, false, true)
 	if len(got) != 1 || got[0].Amount != -480000 {
 		t.Errorf("got %+v", got)
 	}
 	other := booking("2027-01-17", -480000)
 	other.Memo = ynab.Value("ABRECHNUNG KREDITKARTE - XXXXXXXXXXXX1111")
-	if got := far.pairPlanned([]ynab.SaveTransaction{other}, names, []ynab.TransactionDetail{pay}, 5, false); len(got) != 0 {
+	if got := far.pairPlanned([]ynab.SaveTransaction{other}, names, []ynab.TransactionDetail{pay}, 5, false, true); len(got) != 0 {
 		t.Errorf("another card paired: %+v", got)
 	}
 }
@@ -529,8 +625,15 @@ func TestSyncReserved(t *testing.T) {
 			t.Errorf("output holds %s:\n%s", unwanted, out)
 		}
 	}
-	if n := strings.Count(out, `"import_id"`); n != 1 {
-		t.Errorf("%d import ids, want only that of the booking:\n%s", n, out)
+	// The booking at the Apotheke books the reservation taken: cleared,
+	// its memo without the mark. Nothing goes in with an import id.
+	for _, want := range []string{`"id": "taken"`, `"memo": "Apotheke, Luebbecke"`, "reservation, booked"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %s:\n%s", want, out)
+		}
+	}
+	if n := strings.Count(out, `"import_id"`); n != 0 {
+		t.Errorf("%d import ids, want none:\n%s", n, out)
 	}
 	// Another memo: the reservations entered with the old one count as
 	// entered by hand, and are not deleted.
@@ -553,7 +656,7 @@ func TestSyncReserved(t *testing.T) {
 	if !errors.Is(err, ynab.ErrDryRun) {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
-	if strings.Contains(out, "Vorgemerkt: Kaufland") || strings.Contains(out, "DELETE ") || strings.Count(out, `"import_id"`) != 1 {
+	if strings.Contains(out, "Vorgemerkt: Kaufland") || strings.Contains(out, "DELETE ") || strings.Contains(out, `"import_id"`) {
 		t.Errorf("reservations not left out:\n%s", out)
 	}
 	t.Setenv("YNAB_SYNC_CONFIG", "")
@@ -567,5 +670,123 @@ func TestSyncReserved(t *testing.T) {
 	}
 	if strings.Contains(out, "DELETE ") || !strings.Contains(out, `"memo": "Vorgemerkt: Kaufland, Luebbecke"`) {
 		t.Errorf("incomplete fetch:\n%s", out)
+	}
+}
+
+// TestSyncRules: mode rules books an open transaction of another amount,
+// enters a booking due from a schedule from that schedule and moves it on,
+// enters the rest without import id; a second run, with the links the first
+// left, changes nothing.
+func TestSyncRules(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-12-01","until":"2026-12-17","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-16","amount":-92500,"payee":"Stadtwerke Luebbecke","memo":"Abschlag"},
+			{"date":"2026-12-05","amount":-1399,"payee":"NETFLIX.COM","memo":"Abo"},
+			{"date":"2026-12-03","amount":-500,"payee":"Kiosk","memo":""}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second := false
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
+			if second {
+				return `{"transactions":[
+					{"id":"stw","date":"2026-12-16","amount":-92500,"cleared":"cleared","payee_name":"Stadtwerke","subtransactions":[]},
+					{"id":"n1","date":"2026-12-05","amount":-1399,"cleared":"cleared","payee_name":"Netflix","subtransactions":[]},
+					{"id":"k1","date":"2026-12-03","amount":-500,"cleared":"cleared","payee_name":"Kiosk","subtransactions":[]}]}`, true
+			}
+			return `{"transactions":[{"id":"stw","date":"2026-12-15","amount":-90000,"cleared":"uncleared",
+				"payee_name":"Stadtwerke","subtransactions":[]}]}`, true
+		case method == "GET" && strings.HasSuffix(path, "/scheduled_transactions"):
+			if second {
+				return `{"scheduled_transactions":[]}`, true
+			}
+			return `{"scheduled_transactions":[{"id":"nf","date_first":"2026-11-06","date_next":"2026-12-06","frequency":"monthly",
+				"amount":-1399,"account_id":"` + checkingID + `","payee_id":"pn","payee_name":"Netflix","category_id":"` + rentID + `",
+				"memo":"Abo","deleted":false}]}`, true
+		case method == "PATCH" && strings.HasSuffix(path, "/transactions"):
+			return `{"transaction_ids":["stw"],"transactions":[{"id":"stw","date":"2026-12-16","amount":-92500,"cleared":"cleared","subtransactions":[]}]}`, true
+		case method == "POST" && strings.HasSuffix(path, "/transactions"):
+			return `{"transaction_ids":["n1","k1"],"transactions":[
+				{"id":"k1","date":"2026-12-03","amount":-500,"cleared":"cleared","payee_name":"Kiosk","subtransactions":[]},
+				{"id":"n1","date":"2026-12-05","amount":-1399,"memo":"Abo","cleared":"cleared","payee_id":"pn","subtransactions":[]}]}`, true
+		case method == "PUT" && strings.HasSuffix(path, "/scheduled_transactions/nf"):
+			return `{"scheduled_transaction":{"id":"nf","date_next":"2027-01-06","frequency":"monthly","amount":-1399}}`, true
+		}
+		return "", false
+	}}
+	if _, err := run(t, api, "tx", "sync", "--input", path); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"PATCH /plans/last-used/transactions", "POST /plans/last-used/transactions",
+		"PUT /plans/last-used/scheduled_transactions/nf"}
+	if strings.Join(api.requests, ",") != strings.Join(want, ",") {
+		t.Fatalf("requests = %v", api.requests)
+	}
+	patch, _ := json.Marshal(api.bodies[0])
+	for _, w := range []string{`"id":"stw"`, `"amount":-92500`, `"cleared":"cleared"`, `"date":"2026-12-16"`} {
+		if !strings.Contains(string(patch), w) {
+			t.Errorf("patch lacks %s: %s", w, patch)
+		}
+	}
+	post, _ := json.Marshal(api.bodies[1])
+	for _, w := range []string{`"payee_id":"pn"`, `"category_id":"` + rentID + `"`, `"payee_name":"Kiosk"`} {
+		if !strings.Contains(string(post), w) {
+			t.Errorf("post lacks %s: %s", w, post)
+		}
+	}
+	if strings.Contains(string(post), "import_id") {
+		t.Errorf("post holds an import id: %s", post)
+	}
+	put, _ := json.Marshal(api.bodies[2])
+	if !strings.Contains(string(put), `"date":"2027-01-06"`) {
+		t.Errorf("schedule not moved on: %s", put)
+	}
+	// The bank names are kept, for learning aliases.
+	names, err := os.ReadFile(filepath.Join(state, appName, "sync-names-"+checkingID+".json"))
+	if err != nil || !strings.Contains(string(names), `"n1":"NETFLIX.COM"`) {
+		t.Errorf("bank names = %s, %v", names, err)
+	}
+	second, api.requests, api.bodies = true, nil, nil
+	if _, err := run(t, api, "tx", "sync", "--input", path); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.requests) != 0 {
+		t.Errorf("second run: %v", api.requests)
+	}
+	// A run stopped after entering the booking left its schedule: the next
+	// one advances it, where it still stands at that occurrence.
+	adv := `{"advances":[{"key":"FTS:-1399:2026-12-05:x:1","id":"nf","date_next":"2026-12-06","amount":-1399}],"before":[]}`
+	advPath := filepath.Join(state, appName, "sync-schedules-"+checkingID+".json")
+	if err := os.WriteFile(advPath, []byte(adv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(state, appName, "sync-links-"+checkingID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	second, api.requests = false, nil
+	sched := api.extra
+	api.extra = func(method, path string) (string, bool) {
+		if method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions") {
+			return `{"transactions":[{"id":"n1","date":"2026-12-05","amount":-1399,"cleared":"cleared","subtransactions":[]}]}`, true
+		}
+		return sched(method, path)
+	}
+	if err := os.WriteFile(path, []byte(`{"since":"2026-12-01","until":"2026-12-17","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, api, "tx", "sync", "--input", path); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.requests) == 0 || api.requests[0] != "PUT /plans/last-used/scheduled_transactions/nf" {
+		t.Errorf("schedule not advanced: %v", api.requests)
+	}
+	if _, err := os.Stat(advPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("schedules to advance not removed: %v", err)
 	}
 }

@@ -579,14 +579,55 @@ func (s *setup) offersBookings(ctx context.Context, q *aqbanking, acc aqAccount)
 func (s *setup) matching(cfg *syncSettings, cards bool) error {
 	s.section("3d. Matching")
 	s.say("Enter keeps the value in brackets. 'ynab transactions sync --help' explains all settings.")
-	var err error
+	modes := []string{
+		"rules: sync matches bookings itself, to planned and scheduled transactions and reservations, by the rules asked next",
+		"plain: bookings go in as from a file; YNAB matches them and applies its rename rules, sync does nothing else",
+	}
+	initial := 0
+	if cfg.Mode == modePlain {
+		initial = 1
+	}
+	i, err := s.q.Choose("How should sync enter the bookings?", modes, initial)
+	if err != nil {
+		return err
+	}
 	if cfg.Approved, err = s.q.Confirm("Approve imported bookings right away (else they wait for review)?", cfg.Approved); err != nil {
 		return err
 	}
+	if i == 1 {
+		// The settings of mode rules go back to their defaults: mode plain
+		// takes none of them.
+		def := defaultSyncSettings()
+		cfg.Mode = modePlain
+		cfg.MatchDays, cfg.LookBackDays, cfg.Payees, cfg.Memo = def.MatchDays, def.LookBackDays, def.Payees, def.Memo
+		cfg.Planned, cfg.Estimates, cfg.Cards, cfg.Reservations = def.Planned, def.Estimates, def.Cards, def.Reservations
+		// An account with settings of mode rules keeps going by them.
+		for name, sec := range cfg.Accounts {
+			m, ok := sec.(map[string]any)
+			if !ok || m["mode"] != nil {
+				continue
+			}
+			for _, k := range rulesKeys {
+				if _, set := m[k]; set {
+					m["mode"] = modeRules
+					s.say("Account %s keeps going by mode rules, as its settings are of that mode.", name)
+					break
+				}
+			}
+		}
+		return cfg.check()
+	}
+	cfg.Mode = modeRules
 	if cfg.MatchDays, err = s.askInt("How many days may a booking and the planned transaction it stands for be apart?", cfg.MatchDays, 0); err != nil {
 		return err
 	}
 	if cfg.Planned.Adjust, err = s.q.Confirm("Let planned transactions take the amount and date the bank booked?", cfg.Planned.Adjust); err != nil {
+		return err
+	}
+	if cfg.Planned.ExactDays, err = s.askInt("How many days may a booking and an open transaction of the same amount, of any payee, be apart?", cfg.Planned.ExactDays, 0); err != nil {
+		return err
+	}
+	if cfg.Reservations.Enabled, err = s.q.Confirm("Enter what the bank has only reserved as uncleared transactions?", cfg.Reservations.Enabled); err != nil {
 		return err
 	}
 	if cfg.Planned.Adjust {
@@ -631,6 +672,9 @@ func (s *setup) matching(cfg *syncSettings, cards bool) error {
 			return err
 		}
 		if cfg.Cards.PaymentDays, err = s.askInt("How many days after a statement is its payment planned at most?", cfg.Cards.PaymentDays, 1); err != nil {
+			return err
+		}
+		if cfg.Cards.PaymentOffsetDays, err = s.askInt("How many days after a statement does the bank take its payment (0: leave the planned date)?", cfg.Cards.PaymentOffsetDays, 0); err != nil {
 			return err
 		}
 	}

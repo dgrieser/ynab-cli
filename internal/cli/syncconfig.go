@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -24,6 +25,11 @@ type syncSettings struct {
 	Fetcher string `yaml:"fetcher"`
 	// Aqbanking tells how to run AqBanking and where its accounts go.
 	Aqbanking aqbankingSettings `yaml:"aqbanking"`
+	// Mode is how bookings go into YNAB: "plain" imports them with import
+	// ids and leaves all the rest to YNAB, as an import of a file; "rules"
+	// matches them to the transactions and schedules in YNAB by the
+	// settings below and changes those, without YNAB matching anything.
+	Mode string `yaml:"mode"`
 	// Approved approves the bookings instead of leaving them for review.
 	Approved bool `yaml:"approved"`
 	// MatchDays is how many days apart a booking and a transaction in YNAB
@@ -33,9 +39,6 @@ type syncSettings struct {
 	// LookBackDays is how far before the first booking the transactions of
 	// the account are read: the planned ones and the estimates.
 	LookBackDays int `yaml:"look_back_days"`
-	// YNABMatchDays is how far apart YNAB itself matches an import to a
-	// planned transaction of the same amount.
-	YNABMatchDays int `yaml:"ynab_match_days"`
 
 	Payees    payeeSettings    `yaml:"payees"`
 	Memo      memoSettings     `yaml:"memo"`
@@ -44,6 +47,9 @@ type syncSettings struct {
 	Cards     cardSettings     `yaml:"cards"`
 	// Reservations tells what to do with what the bank has only reserved.
 	Reservations reservationSettings `yaml:"reservations"`
+	// LegacyExactDays is planned.exact_days by its name of earlier
+	// versions, ynab_match_days.
+	LegacyExactDays *int `yaml:"ynab_match_days,omitempty"`
 
 	// Accounts holds settings of single accounts, by the name of the YNAB
 	// account: any of the settings above but fetcher and aqbanking.
@@ -90,6 +96,9 @@ type plannedSettings struct {
 	Tolerance int `yaml:"tolerance"`
 	// PaymentTolerance is the same for a planned payment: a transfer.
 	PaymentTolerance int `yaml:"payment_tolerance"`
+	// ExactDays is how far apart a booking and an open transaction of the
+	// same amount may be dated to count as one, whatever their payees.
+	ExactDays int `yaml:"exact_days"`
 }
 
 type estimateSettings struct {
@@ -145,14 +154,14 @@ type reservationSettings struct {
 
 func defaultSyncSettings() syncSettings {
 	return syncSettings{
-		Fetcher:       fetcherAqbanking,
-		Aqbanking:     aqbankingSettings{Command: "aqbanking-cli", Accounts: map[string]string{}},
-		MatchDays:     5,
-		LookBackDays:  45,
-		YNABMatchDays: 10,
-		Payees:        payeeSettings{MinWordLength: 3, LearnAliases: true},
-		Memo:          memoSettings{Key: "match:", References: true, ReferenceLength: 6, Tolerance: 50},
-		Planned:       plannedSettings{Adjust: true, Tolerance: 30, PaymentTolerance: 50},
+		Fetcher:      fetcherAqbanking,
+		Mode:         modeRules,
+		Aqbanking:    aqbankingSettings{Command: "aqbanking-cli", Accounts: map[string]string{}},
+		MatchDays:    5,
+		LookBackDays: 45,
+		Payees:       payeeSettings{MinWordLength: 3, LearnAliases: true},
+		Memo:         memoSettings{Key: "match:", References: true, ReferenceLength: 6, Tolerance: 50},
+		Planned:      plannedSettings{Adjust: true, Tolerance: 30, PaymentTolerance: 50, ExactDays: 10},
 		Estimates: estimateSettings{Enabled: true, Flag: "orange",
 			MemoWords: []string{"schätzung", "schaetzung", "platzhalter", "estimate"},
 			Days:      5, ByPayee: true, ByCategory: true, DeleteWhenOver: true, SettleDays: 3},
@@ -188,7 +197,15 @@ func loadSyncSettings(path string, named bool) (syncSettings, error) {
 	if err := yaml.UnmarshalWithOptions(data, &s, yaml.Strict()); err != nil {
 		return s, fmt.Errorf("%s: %w", path, err)
 	}
+	s.migrate()
 	if err := s.check(); err != nil {
+		return s, fmt.Errorf("%s: %w", path, err)
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return s, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := checkModeKeys(raw); err != nil {
 		return s, fmt.Errorf("%s: %w", path, err)
 	}
 	for name := range s.Accounts {
@@ -229,6 +246,7 @@ func (s syncSettings) forAccount(names ...string) (syncSettings, error) {
 	if err := yaml.UnmarshalWithOptions(data, &out, yaml.Strict()); err != nil {
 		return s, fmt.Errorf("accounts: %s: %w", names[0], err)
 	}
+	out.migrate()
 	if out.Fetcher != s.Fetcher || len(out.Accounts) != len(s.Accounts) || !reflect.DeepEqual(out.Aqbanking, s.Aqbanking) {
 		return s, fmt.Errorf("accounts: %s: fetcher, aqbanking and accounts are settings of all accounts", names[0])
 	}
@@ -236,6 +254,64 @@ func (s syncSettings) forAccount(names ...string) (syncSettings, error) {
 		return s, fmt.Errorf("accounts: %s: %w", names[0], err)
 	}
 	return out, nil
+}
+
+// migrate takes over settings by their names of earlier versions.
+func (s *syncSettings) migrate() {
+	if s.LegacyExactDays != nil {
+		s.Planned.ExactDays, s.LegacyExactDays = *s.LegacyExactDays, nil
+	}
+}
+
+const (
+	modePlain = "plain"
+	modeRules = "rules"
+)
+
+// rulesKeys are the settings only mode rules follows.
+var rulesKeys = []string{"match_days", "look_back_days", "payees", "memo", "planned", "estimates", "cards", "reservations", "ynab_match_days"}
+
+// checkModeKeys refuses settings of mode rules where the file sets mode
+// plain: the two do not mix. raw is the file as read; settings of all
+// accounts are refused only where no account goes by mode rules.
+func checkModeKeys(raw map[string]any) error {
+	mode := func(m map[string]any, def string) string {
+		if v, ok := m["mode"].(string); ok {
+			return v
+		}
+		return def
+	}
+	set := func(m map[string]any) []string {
+		var out []string
+		for _, k := range rulesKeys {
+			if _, ok := m[k]; ok {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+	top := mode(raw, modeRules)
+	anyRules := top == modeRules
+	var errs []error
+	accounts, _ := raw["accounts"].(map[string]any)
+	names := make([]string, 0, len(accounts))
+	for name := range accounts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		sec, _ := accounts[name].(map[string]any)
+		m := mode(sec, top)
+		if m == modeRules {
+			anyRules = true
+		} else if keys := set(sec); len(keys) > 0 {
+			errs = append(errs, fmt.Errorf("accounts: %s: mode %s takes none of %s", name, modePlain, strings.Join(keys, ", ")))
+		}
+	}
+	if keys := set(raw); !anyRules && len(keys) > 0 {
+		errs = append(errs, fmt.Errorf("mode %s takes none of %s", modePlain, strings.Join(keys, ", ")))
+	}
+	return errors.Join(errs...)
 }
 
 func (s syncSettings) check() error {
@@ -247,7 +323,7 @@ func (s syncSettings) check() error {
 		errs = append(errs, errors.New("aqbanking.command must not be empty"))
 	}
 	for name, v := range map[string]int{"match_days": s.MatchDays, "look_back_days": s.LookBackDays,
-		"ynab_match_days": s.YNABMatchDays, "planned.tolerance": s.Planned.Tolerance,
+		"planned.exact_days": s.Planned.ExactDays, "planned.tolerance": s.Planned.Tolerance,
 		"planned.payment_tolerance": s.Planned.PaymentTolerance, "estimates.days": s.Estimates.Days,
 		"estimates.settle_days": s.Estimates.SettleDays, "payees.min_word_length": s.Payees.MinWordLength,
 		"memo.reference_length": s.Memo.ReferenceLength, "memo.tolerance": s.Memo.Tolerance,
@@ -255,6 +331,9 @@ func (s syncSettings) check() error {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf("%s must not be negative", name))
 		}
+	}
+	if s.Mode != modePlain && s.Mode != modeRules {
+		errs = append(errs, fmt.Errorf("mode must be %q or %q", modePlain, modeRules))
 	}
 	if s.Reservations.Enabled && strings.TrimSpace(s.Reservations.Memo) == "" {
 		errs = append(errs, errors.New("reservations.memo must not be empty"))
@@ -308,10 +387,13 @@ type matchRules struct {
 	MemoTolerance       int      `json:"memo_tolerance"`
 	PlannedPct          int      `json:"planned_pct"`
 	PaymentPct          int      `json:"payment_pct"`
-	YNABMatchDays       int      `json:"ynab_match_days"`
-	ByPayee             bool     `json:"by_payee"`
-	ByCategory          bool     `json:"by_category"`
-	DeleteWhenOver      bool     `json:"delete_when_over"`
+	ExactDays           int      `json:"exact_days"`
+	// ReservedMemo starts the memo of the reservations sync entered; ""
+	// where reservations are left out.
+	ReservedMemo   string `json:"reserved_memo"`
+	ByPayee        bool   `json:"by_payee"`
+	ByCategory     bool   `json:"by_category"`
+	DeleteWhenOver bool   `json:"delete_when_over"`
 }
 
 func (s syncSettings) rules() matchRules {
@@ -326,9 +408,45 @@ func (s syncSettings) rules() matchRules {
 		MemoTolerance:       s.Memo.Tolerance,
 		PlannedPct:          s.Planned.Tolerance,
 		PaymentPct:          s.Planned.PaymentTolerance,
-		YNABMatchDays:       s.YNABMatchDays,
+		ExactDays:           s.Planned.ExactDays,
+		ReservedMemo:        reservedMemoOf(s),
 		ByPayee:             s.Estimates.ByPayee,
 		ByCategory:          s.Estimates.ByCategory,
 		DeleteWhenOver:      s.Estimates.DeleteWhenOver,
 	}
+}
+
+// reservedMemoOf is reservations.memo where reservations are entered, else "".
+func reservedMemoOf(s syncSettings) string {
+	if !s.Reservations.Enabled {
+		return ""
+	}
+	return s.Reservations.Memo
+}
+
+// showSettings is the YAML of the settings, every key, as a file to start
+// from. With mode plain, the settings of mode rules are left out: such a file
+// takes none of them, but in the section of an account by mode rules.
+func showSettings(s syncSettings) ([]byte, error) {
+	data, err := yaml.Marshal(s)
+	if err != nil || s.Mode != modePlain {
+		return data, err
+	}
+	// An account by mode rules takes them from here.
+	for _, sec := range s.Accounts {
+		if m, ok := sec.(map[string]any); ok && m["mode"] == modeRules {
+			return data, nil
+		}
+	}
+	var ms yaml.MapSlice
+	if err := yaml.UnmarshalWithOptions(data, &ms, yaml.UseOrderedMap()); err != nil {
+		return nil, err
+	}
+	var out yaml.MapSlice
+	for _, item := range ms {
+		if !slices.Contains(rulesKeys, fmt.Sprint(item.Key)) {
+			out = append(out, item)
+		}
+	}
+	return yaml.Marshal(out)
 }

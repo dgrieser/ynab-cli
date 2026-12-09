@@ -90,12 +90,15 @@ func (m matchRules) sameName(a, b string) bool {
 	return w != "" && has(wa, w)
 }
 
-// adjustment gives a planned transaction the amount and date of a booking.
+// adjustment gives a planned transaction the amount and date of a booking:
+// the transaction stands for the booking from then on.
 type adjustment struct {
 	Booking int // index in the bookings
 	Tx      ynab.TransactionDetail
 	Amount  int64
 	Date    string
+	// Exact tells that the transaction had the amount of the booking.
+	Exact bool
 }
 
 // within tells whether b differs from a by at most pct percent of a.
@@ -110,34 +113,53 @@ func within(a, b int64, pct int64) bool {
 	return d*100 <= a*pct
 }
 
-// pairPlanned finds the planned transactions the new bookings stand for
-// where the bank booked another amount. names holds for each booking the
-// names its payee goes by: the bank's and the YNAB payees earlier imports of
-// that bank name got. A booking with an open transaction of the same amount
-// within YNABMatchDays is left to YNAB, which matches those itself.
-// Otherwise it pairs, in this order, with an open transaction within days
-// of it:
+// pairPlanned finds the open transactions the new bookings stand for. names
+// holds for each booking the names its payee goes by: the bank's and the
+// YNAB payees earlier bookings of that bank name got. A booking pairs first
+// with an open transaction of the same amount within ExactDays, whatever its
+// payee, a reservation sync entered included, split or not. Otherwise it
+// pairs, in this order, with an open transaction within days of it:
 //
 //   - one of the same payee, not an estimate, within PlannedPct percent of
 //     the amount;
 //   - a planned payment within PaymentPct percent of the amount: a transfer
 //     marked as an estimate, or on a card any transfer into it.
 //
-// Estimates of spending are not paired: bookings use them up instead.
+// Estimates of spending are paired only by amount: bookings use them up
+// instead. With adjust false, only those of the same amount pair.
 func (m matchRules) pairPlanned(bookings []ynab.SaveTransaction, names [][]string, existing []ynab.TransactionDetail,
-	days int, card bool) []adjustment {
+	days int, card, adjust bool) []adjustment {
 	used := map[string]bool{}
-	// Bookings YNAB matches by amount keep their planned transactions.
+	var out []adjustment
 	exact := make([]bool, len(bookings))
-	for n, b := range bookings {
-		for _, e := range existing {
-			if open(e) && !used[e.ID] && e.Amount == *b.Amount && dayGap(e.Date, *b.Date) <= m.YNABMatchDays {
-				used[e.ID], exact[n] = true, true
-				break
+	// In the order of their dates, each booking takes the earliest
+	// transaction of its amount: so bookings and transactions of one amount
+	// pair in order, and none takes the one a later booking needs.
+	order := make([]int, len(bookings))
+	for n := range order {
+		order[n] = n
+	}
+	sort.SliceStable(order, func(x, y int) bool { return *bookings[order[x]].Date < *bookings[order[y]].Date })
+	for _, n := range order {
+		b := bookings[n]
+		var pick *ynab.TransactionDetail
+		for k := range existing {
+			e := &existing[k]
+			// A split of the amount is booked as it is: its parts stay.
+			whole := !e.Deleted && e.ImportID == nil && e.MatchedTransactionID == nil && e.Cleared == "uncleared"
+			if (whole || isReserved(*e, m.ReservedMemo)) && !used[e.ID] && e.Amount == *b.Amount &&
+				dayGap(e.Date, *b.Date) <= m.ExactDays && (pick == nil || e.Date < pick.Date) {
+				pick = e
 			}
 		}
+		if pick != nil {
+			used[pick.ID], exact[n] = true, true
+			out = append(out, adjustment{Booking: n, Tx: *pick, Amount: *b.Amount, Date: *b.Date, Exact: true})
+		}
 	}
-	var out []adjustment
+	if !adjust {
+		return out
+	}
 	for n, b := range bookings {
 		if exact[n] {
 			continue

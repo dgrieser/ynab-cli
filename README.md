@@ -163,22 +163,45 @@ does: the helper `ynab-fints` in [`fints/`](fints/README.md), based on
 python-fints, needs a FinTS product id registered with the Deutsche
 Kreditwirtschaft. Set `fetcher: ynab-fints` to use it.
 
-`sync` leaves out bookings YNAB
-already holds: those an earlier sync imported, and those with a transaction
-from the bank link or `import-csv` with the same amount and a date at most
-`match_days` apart, a transaction entered by hand and matched to an import of
-the bank link included. A transaction entered by hand and cleared holds the
-booking too: sync keeps which one in `~/.local/state/ynab-cli`, so it holds
-no other. Card purchases the bank has only reserved so far
-("Vorgemerkt") are entered uncleared, without import id, with a memo starting
-`Vorgemerkt:` (`reservations.memo`; `reservations.enabled: false` leaves them
-out), unless a transaction of that amount is entered already. Once
-the bank books one, YNAB matches the booking to it, and its category stays; a
-reservation the bank drops is deleted. It imports the rest the way `import-csv`
-does. Do not sync an account that YNAB itself links to the bank: unlink it in
-YNAB once `sync` works for it.
+`sync` works in one of two modes, set with `mode` for all accounts or per
+account under `accounts`. The two do not mix: with `mode: plain`, the
+settings of mode rules are an error.
 
-`sync` also brings what you planned in line with what the bank booked. Card
+- **plain** imports the bookings the way `import-csv` does: with import ids
+  and the bank's payee names. YNAB does the rest: it matches them to what you
+  entered or scheduled, applies its payee rename rules and categories.
+  Reservations are left out. So are bookings up to the newest one YNAB holds
+  from elsewhere (its bank link, `import-csv`, an earlier sync in mode rules),
+  as YNAB would take them for new ones. Nothing else changes.
+- **rules** (the default) does all of it itself, and YNAB matches nothing:
+  bookings go in without import id. A booking held already is left out: one
+  a transaction holds from an earlier sync (sync keeps which in
+  `~/.local/state/ynab-cli/sync-links-*.json`), or one with a transaction
+  from the bank link or `import-csv`, or entered by hand and cleared, of the
+  same amount and at most `match_days` apart. Each other booking books, in
+  this order:
+  an open transaction of its amount at most `planned.exact_days` (10) apart,
+  whatever its payee; a reservation; a planned transaction as below. Booked,
+  it is cleared and takes the amount and date of the bank. Else it is entered
+  from the next occurrence of a schedule of its payee and amount (within
+  `planned.tolerance`) at most `match_days` apart, and the schedule moves on
+  to the occurrence after, or goes when none follows. The rest is entered in
+  the category of the payee's latest transaction.
+
+Card purchases the bank has only reserved so far ("Vorgemerkt") are entered
+in mode rules uncleared, with a memo starting `Vorgemerkt:`
+(`reservations.memo`; `reservations.enabled: false` leaves them out), unless
+a transaction of that amount is entered already. Once the bank books one,
+sync books the reservation with it, and its category stays; a reservation
+the bank drops is deleted. Do not sync an account that YNAB itself links to
+the bank: unlink it in YNAB once `sync` works for it.
+
+Switching from rules to plain, the import starts after the newest booking
+sync entered. Switching from plain to rules, the bookings imported already
+are held by their transactions.
+
+In mode rules, `sync` also brings what you planned in line with what the
+bank booked. Card
 accounts are synced first, so their payments are set before the current
 account books them.
 
@@ -188,7 +211,7 @@ account books them.
   `planned.tolerance` (30 %) of the amount and at most `match_days` apart. A
   bank name counts as the same payee when earlier imports of it got that YNAB
   payee, so "Familienkasse" finds "Kindergeld", or when `payees.aliases`
-  says so. YNAB then matches the import to it.
+  says so.
 - **Memos.** The memo of a planned transaction or an estimate can pick out
   its bookings when the payee names differ. `match: aral|shell` in the memo
   (`memo.key`) is a regular expression for the bank name and memo of the
@@ -235,10 +258,10 @@ aqbanking:
   config_dir: ""        # the configuration folder of AqBanking; "" for ~/.aqbanking
   pin_file: ""          # the PIN for runs without a terminal: PIN_<BLZ>_<user> = "..."
   accounts: {}          # IBAN or card number: YNAB account
+mode: rules             # rules: sync matches itself; plain: import as from a file, YNAB matches
 approved: false         # approve the bookings instead of leaving them for review
 match_days: 5           # how far apart a booking and its transaction in YNAB may be
 look_back_days: 45      # how far before the first booking to read the planned transactions
-ynab_match_days: 10     # how far apart YNAB itself matches an import of the same amount
 payees:
   min_word_length: 3    # the first word this long of a name must be in the other name
   learn_aliases: true   # a bank name stands for the YNAB payees earlier imports of it got
@@ -252,6 +275,7 @@ planned:
   adjust: true          # planned transactions take the amount the bank booked
   tolerance: 30         # percent, for a transaction of the same payee
   payment_tolerance: 50 # percent, for a planned payment (transfer)
+  exact_days: 10        # how far apart an open transaction of the same amount, any payee, may be
 estimates:
   enabled: true         # bookings use up estimates
   flag: orange          # the flag that marks an estimate; "" for none

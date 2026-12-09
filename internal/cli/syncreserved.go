@@ -12,12 +12,7 @@ import (
 // reservedMemo starts the memo of a transaction sync entered for a card
 // booking the bank has only reserved so far (vorgemerkt); "" where
 // reservations are left out.
-func (r *syncRun) reservedMemo() string {
-	if !r.o.Reservations.Enabled {
-		return ""
-	}
-	return r.o.Reservations.Memo
-}
+func (r *syncRun) reservedMemo() string { return r.m.ReservedMemo }
 
 // isReserved tells whether sync entered e for a reservation of the bank, its
 // memo starting with memo, and it is not booked yet; split into categories or
@@ -71,7 +66,7 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 			return !e.Deleted && e.ImportID == nil && e.MatchedTransactionID == nil && e.Cleared == "uncleared" &&
 				!m.isEstimate(e)
 		}
-		e := find(b, held, o.YNABMatchDays)
+		e := find(b, held, o.Planned.ExactDays)
 		if e == nil {
 			e = find(b, handCleared, o.MatchDays)
 		}

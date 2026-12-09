@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-yaml"
 	"github.com/mittwald/cli-kit/notice"
 	"github.com/spf13/cobra"
 
@@ -74,22 +73,40 @@ AqBanking. Any other fetcher is a program that prints what 'ynab-fints fetch'
 prints, such as the helper ynab-fints (fints/README.md), whose configuration
 maps the accounts.
 
-A booking YNAB holds already is left out: one an earlier sync imported, or
-one with a transaction from the bank link or import-csv with the same amount
-and a date at most match_days apart; a transaction entered by hand and
-cleared holds one too. The others are imported as import-csv
-does: YNAB matches them to transactions entered by hand or from a schedule
-of the same amount. The bookings are cleared, and left for review unless
-approved.
+Sync goes by one of two modes, set by mode, for all accounts or for each in
+the section accounts. The two do not mix: mode plain refuses the settings of
+mode rules.
 
-A card purchase the bank has only reserved ("Vorgemerkt") is entered
-uncleared, without import id and with a memo starting with reservations.memo
-("Vorgemerkt: "), unless a transaction of its amount is entered already:
-YNAB matches the booking to it once the bank books it. One the bank no longer
-reserves and no booking took is deleted. With reservations.enabled false,
-reservations are left out.
+  plain   The bookings go in as from a file of the bank, with import ids and
+          the bank's payee names: YNAB matches them to what was entered,
+          applies its rename rules and categories. Reservations are left out,
+          as are bookings up to the newest one YNAB holds from elsewhere (its
+          bank link, import-csv, an earlier sync by rules). Nothing else is
+          changed.
+  rules   Sync does all of it, and YNAB matches nothing: bookings go in
+          without import id. A booking held already is left out: one a
+          transaction holds from an earlier sync (the file sync-links-* in
+          the state directory tells which), or one with a transaction from
+          the bank link or import-csv, or entered by hand and cleared, of the
+          same amount and at most match_days apart. Of the others, each
+          books what stands for it, cleared, with the amount and date the
+          bank booked: an open transaction of its amount at most
+          planned.exact_days apart, a reservation, a planned transaction as
+          below; or it is entered from the next occurrence of a schedule of
+          its payee and amount (within planned.tolerance) at most match_days
+          apart, and the schedule moves on to the occurrence after. The rest
+          is entered in the category of the payee's latest transaction.
+          The bookings are cleared, and left for review unless approved.
 
-What was planned in YNAB is brought in line with what the bank booked:
+A card purchase the bank has only reserved ("Vorgemerkt") is entered, by
+mode rules, uncleared, with a memo starting with reservations.memo
+("Vorgemerkt: "), unless a transaction of its amount is entered already. The
+booking that follows books it. One the bank no longer reserves and no
+booking took is deleted. With reservations.enabled false, reservations are
+left out.
+
+By mode rules, what was planned in YNAB is brought in line with what the
+bank booked:
 
   Planned transactions   A transaction entered by hand or from a schedule,
                          not cleared yet, takes the amount and date of the
@@ -152,7 +169,7 @@ bookings.`,
 				return err
 			}
 			if showConfig {
-				out, err := yaml.Marshal(cfg)
+				out, err := showSettings(cfg)
 				if err != nil {
 					return err
 				}

@@ -189,6 +189,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"id":"` + groceriesID + `","category_group_id":"ffffffff-0000-0000-0000-000000000001","name":"Groceries","budgeted":0,"activity":0,"balance":0},
 			{"id":"` + rentID + `","category_group_id":"ffffffff-0000-0000-0000-000000000001","name":"Rent","budgeted":0,"activity":0,"balance":0}]}],
 			"server_knowledge":1}`
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/scheduled_transactions"):
+		data = `{"scheduled_transactions":[],"server_knowledge":1}`
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/payees"):
 		data = `{"payees":[{"id":"` + reweID + `","name":"REWE","categorization":"history"}],"server_knowledge":1}`
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/transactions"):
@@ -657,11 +659,13 @@ func TestSyncInput(t *testing.T) {
 	if !errors.Is(err, ynab.ErrDryRun) {
 		t.Fatalf("err = %v", err)
 	}
-	for _, want := range []string{`"import_id": "FTS:-12500:2026-12-02:` + idHash("REWE Markt", "REWE Markt, Berlin") + `:1"`,
-		`"payee_id": "` + reweID + `"`, `"cleared": "cleared"`} {
+	for _, want := range []string{`"payee_id": "` + reweID + `"`, `"cleared": "cleared"`, `"amount": -12500`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dry run lacks %s:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, `"import_id"`) {
+		t.Errorf("mode rules sent an import id:\n%s", out)
 	}
 	for _, unwanted := range []string{"2026-11-19", `"amount": -1,`} {
 		if strings.Contains(out, unwanted) {
@@ -715,5 +719,54 @@ func TestPassNegativeNumbers(t *testing.T) {
 	out, _ := run(t, api, passNegativeNumbers(Root(), []string{"--dry-run", "categories", "assign", "groc", "-4,50"})...)
 	if !strings.Contains(out, `"budgeted": -4500`) {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+// TestSyncPlain: mode plain imports the bookings with import ids and the
+// bank's payee names, leaves reservations out, starts after the newest
+// booking YNAB holds from elsewhere, and changes nothing else.
+func TestSyncPlain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-11-20","until":"2026-12-05","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-02","amount":-12500,"payee":"REWE Markt","memo":"REWE Markt, Berlin"},
+			{"date":"2026-11-28","amount":-3000,"payee":"Old","memo":""},
+			{"date":"2026-12-03","amount":-700,"payee":"Baecker","memo":"","reserved":true}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: plain\n"))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		if method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions") {
+			// imported by YNAB's bank link up to 29 November
+			return `{"transactions":[{"id":"y","date":"2026-11-29","amount":-3000,"cleared":"cleared",
+				"import_id":"YNAB:-3000:2026-11-29:1","subtransactions":[]}],"server_knowledge":1}`, true
+		}
+		return "", false
+	}}
+	out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	for _, want := range []string{`"import_id": "FTS:-12500:2026-12-02:` + idHash("REWE Markt", "REWE Markt, Berlin") + `:1"`,
+		`"payee_name": "REWE Markt"`, "POST "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run lacks %s:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{`"payee_id"`, `"category_id"`, "-3000", "-700", "PATCH ", "PUT ", "DELETE "} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("dry run holds %s:\n%s", unwanted, out)
+		}
+	}
+	// Settings of mode rules do not go with mode plain.
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: plain\nmatch_days: 3\n"))
+	if _, err := run(t, api, "--dry-run", "tx", "sync", "--input", path); err == nil || !strings.Contains(err.Error(), "match_days") {
+		t.Errorf("err = %v", err)
+	}
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: plain\naccounts:\n  Checking:\n    mode: rules\n    planned:\n      tolerance: 5\n"))
+	if _, err := run(t, api, "--dry-run", "tx", "sync", "--input", path); !errors.Is(err, ynab.ErrDryRun) {
+		t.Errorf("an account by rules: err = %v", err)
 	}
 }

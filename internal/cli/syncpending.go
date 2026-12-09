@@ -8,43 +8,35 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/mittwald/cli-kit/notice"
 
 	"github.com/dgrieser/ynab-cli/internal/ynab"
 )
 
-// What bookings do to the estimates of an account is decided after they are
-// imported, and made then. So that a run stopped in between is finished by
-// the next one, a file keeps, from before the bookings are imported until
-// the estimates are changed, what that takes: the bookings, the estimates as
-// they were and their periods. The next run looks for the bookings: where
-// they were imported, it works out the changes from what YNAB made of them
-// and makes those to estimates still as they were; where not, it drops the
-// file, and does it all anew when it imports the bookings.
+// What bookings do to the estimates of an account is worked out before they
+// are entered, and done after. So that a run stopped in between is finished
+// by the next one, a file keeps, from before the bookings are entered until
+// the estimates are changed, what that takes: what the bookings spend, the
+// estimates as they were and their periods. The next run uses up the
+// estimates by the bookings that were entered, as the links tell, where the
+// estimates are still as they were, and drops the file.
 
 // pending is what a run left for an account.
 type pending struct {
-	Since     string   `json:"since"`
-	ImportIDs []string `json:"import_ids"`
-	// Names are the payee names of each booking, by import id.
-	Names map[string][]string `json:"names"`
+	Spends []keyedSpend `json:"spends"`
 	// Before are the ids of the transactions of the account before the
-	// import: those a booking was matched to.
+	// bookings were entered: none of them is one entered.
 	Before []string `json:"before"`
-	// Reserved are the reservations sync entered among those: a booking
-	// matched to one is new spending all the same, in its categories.
-	Reserved  map[string]reservedHold  `json:"reserved,omitempty"`
+	// Adjusted are the reservations the bookings book, by import id of the
+	// booking: one cleared is booked.
+	Adjusted  map[string]string        `json:"adjusted,omitempty"`
 	Estimates []ynab.TransactionDetail `json:"estimates"`
 	Rules     matchRules               `json:"rules"`
 	Periods   pendingPeriods           `json:"periods"`
-}
-
-// reservedHold is a reservation sync entered: its category, or the parts it
-// was split into.
-type reservedHold struct {
-	CategoryID string      `json:"category_id,omitempty"`
-	Parts      []spendPart `json:"parts,omitempty"`
 }
 
 type pendingPeriods struct {
@@ -74,30 +66,15 @@ func (r *syncRun) pendingPath(acc ynab.Account) (string, error) {
 }
 
 // savePending keeps what it takes to finish the changes to the estimates of
-// the account after importing bookings; names are the payee names of each.
-func (r *syncRun) savePending(acc ynab.Account, bookings []ynab.SaveTransaction, names [][]string,
-	existing, estimates []ynab.TransactionDetail, p periods) error {
+// the account after entering bookings.
+func (r *syncRun) savePending(acc ynab.Account, pd pending, p periods) error {
 	path, err := r.pendingPath(acc)
 	if err != nil {
 		return err
 	}
-	pd := pending{Since: earliest(bookings), Names: map[string][]string{}, Estimates: estimates,
-		Rules: r.m, Periods: pendingPeriods{StatementDay: p.statementDay, LastStatement: p.lastStatement,
-			NextStatement: p.nextStatement, Until: p.until, Days: p.days, SettleDays: p.settleDays}}
-	for i, b := range bookings {
-		id, _ := b.ImportID.Get()
-		pd.ImportIDs = append(pd.ImportIDs, id)
-		pd.Names[id] = names[i]
-	}
-	for _, e := range existing {
-		pd.Before = append(pd.Before, e.ID)
-		if isReserved(e, r.reservedMemo()) {
-			if pd.Reserved == nil {
-				pd.Reserved = map[string]reservedHold{}
-			}
-			pd.Reserved[e.ID] = reservedHold{CategoryID: str(e.CategoryID), Parts: splitParts(e)}
-		}
-	}
+	pd.Rules = r.m
+	pd.Periods = pendingPeriods{StatementDay: p.statementDay, LastStatement: p.lastStatement,
+		NextStatement: p.nextStatement, Until: p.until, Days: p.days, SettleDays: p.settleDays}
 	data, err := json.Marshal(pd)
 	if err != nil {
 		return err
@@ -118,10 +95,9 @@ func (r *syncRun) clearPending(acc ynab.Account) {
 	}
 }
 
-// finishPending finishes what an earlier run left for an account, where it
-// imported the bookings: the changes to the estimates, worked out from the
-// bookings as YNAB holds them, to estimates that still have the amount
-// they had.
+// finishPending finishes what an earlier run left for an account: the
+// changes to the estimates by the bookings it entered, to estimates that
+// still are as they were.
 func (r *syncRun) finishPending(acc ynab.Account) error {
 	path, err := r.pendingPath(acc)
 	if err != nil {
@@ -134,93 +110,46 @@ func (r *syncRun) finishPending(acc ynab.Account) error {
 	if err != nil {
 		return err
 	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if _, ok := keys["import_ids"]; ok {
+		return r.finishLegacyPending(acc, path, data)
+	}
 	var pd pending
 	if err := json.Unmarshal(data, &pd); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	res, err := r.c.GetTransactionsByAccount(r.a.ctx, r.plan, acc.ID, ynab.TransactionFilter{SinceDate: pd.Since})
+	entered, byID, err := r.enteredBookings(acc, pd.Spends, pd.Before, pd.Adjusted)
 	if err != nil {
 		return err
 	}
-	want := map[string]bool{}
-	for _, id := range pd.ImportIDs {
-		want[id] = true
-	}
-	before := map[string]bool{}
-	for _, id := range pd.Before {
-		before[id] = true
-	}
-	// Bookings matched to a transaction of before book it; the others are
-	// new spending.
-	imported, booked := false, map[string]bool{}
 	var spends []spend
-	for _, t := range res.Transactions {
-		if t.Deleted || t.ImportID == nil || !want[*t.ImportID] {
+	for _, k := range pd.Spends {
+		id, ok := entered[k.Key]
+		if !ok {
 			continue
 		}
-		imported = true
-		// Matched to a reservation sync entered: spending in the
-		// reservation's category.
-		hold, reserved := pd.Reserved[t.ID]
-		if !reserved && t.MatchedTransactionID != nil {
-			hold, reserved = pd.Reserved[*t.MatchedTransactionID]
+		if t, ok := byID[id]; ok && k.Spend.CategoryID == "" && len(t.Subtransactions) == 0 {
+			k.Spend.CategoryID = str(t.CategoryID)
 		}
-		if reserved {
-			booked[t.ID] = true
-			if t.MatchedTransactionID != nil {
-				booked[*t.MatchedTransactionID] = true
-			}
-			parts := hold.Parts
-			if len(parts) == 0 {
-				cat := hold.CategoryID
-				if cat == "" {
-					cat = str(t.CategoryID)
-				}
-				parts = []spendPart{{Amount: t.Amount, CategoryID: cat}}
-			}
-			for _, p := range parts {
-				spends = append(spends, spend{Date: t.Date, Amount: p.Amount, Payees: pd.Names[*t.ImportID],
-					Memo: str(t.Memo), CategoryID: p.CategoryID})
-			}
-			continue
-		}
-		if before[t.ID] || t.MatchedTransactionID != nil {
-			booked[t.ID] = true
-			if t.MatchedTransactionID != nil {
-				booked[*t.MatchedTransactionID] = true
-			}
-			continue
-		}
-		spends = append(spends, spend{Date: t.Date, Amount: t.Amount, Payees: pd.Names[*t.ImportID], Memo: str(t.Memo),
-			CategoryID: str(t.CategoryID)})
+		spends = append(spends, k.Spend)
 	}
-	if imported {
+	if len(spends) > 0 {
 		notice.Infof("%s: finishing the changes to estimates an earlier sync left", acc.Name)
-		var est []ynab.TransactionDetail
-		for _, e := range pd.Estimates {
-			if !booked[e.ID] {
-				est = append(est, e)
-			}
-		}
 		pp := pd.Periods
 		p := periods{statementDay: pp.StatementDay, lastStatement: pp.LastStatement,
 			nextStatement: pp.NextStatement, until: pp.Until, days: pp.Days, settleDays: pp.SettleDays}
-		byID := map[string]ynab.TransactionDetail{}
-		for _, t := range res.Transactions {
-			byID[t.ID] = t
-		}
-		for _, ch := range pd.Rules.useEstimates(spends, est, p) {
-			t, ok := byID[ch.Tx.ID]
-			if !ok {
-				got, err := r.c.GetTransaction(r.a.ctx, r.plan, ch.Tx.ID)
-				if ynab.IsNotFound(err) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				t = got.Transaction
+		for _, ch := range pd.Rules.useEstimates(spends, pd.Estimates, p) {
+			got, err := r.c.GetTransaction(r.a.ctx, r.plan, ch.Tx.ID)
+			if ynab.IsNotFound(err) {
+				continue
 			}
+			if err != nil {
+				return err
+			}
+			t := got.Transaction
 			if t.Deleted || t.Amount != ch.Tx.Amount || t.Date != ch.Tx.Date || str(t.PayeeName) != str(ch.Tx.PayeeName) ||
 				str(t.CategoryID) != str(ch.Tx.CategoryID) || !pd.Rules.isEstimate(t) || t.TransferAccountID != nil {
 				continue // changed since: leave it
@@ -235,4 +164,96 @@ func (r *syncRun) finishPending(acc ynab.Account) error {
 		r.clearPending(acc)
 	}
 	return nil
+}
+
+// keyParts is the amount and date of the booking of an import id.
+func keyParts(id string) (int64, string, bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) < 3 || !isDate(parts[2]) {
+		return 0, "", false
+	}
+	amount, err := strconv.ParseInt(parts[1], 10, 64)
+	return amount, parts[2], err == nil
+}
+
+// enteredBookings tells which of the bookings spends stands for are in
+// YNAB, by the id of the transaction that holds each: those the links name,
+// and, where a run stopped before it kept the links, those a transaction
+// holds that has no import id and the amount and date of the booking,
+// cleared, and was not there before, or the reservation it books, cleared.
+// It gives the transactions of the account read as well, by id.
+func (r *syncRun) enteredBookings(acc ynab.Account, spends []keyedSpend, before []string,
+	adjusted map[string]string) (map[string]string, map[string]ynab.TransactionDetail, error) {
+	links, err := r.loadLinks(acc)
+	if err != nil {
+		return nil, nil, err
+	}
+	entered, linked := map[string]string{}, map[string]bool{}
+	for _, id := range before {
+		linked[id] = true
+	}
+	for id, ids := range links {
+		linked[id] = true
+		for _, imp := range ids {
+			entered[imp] = id
+		}
+	}
+	var open []string
+	since, read := "", false
+	for _, k := range spends {
+		_, date, ok := keyParts(k.Key)
+		if !ok {
+			continue
+		}
+		_, done := entered[k.Key]
+		if !done && !slices.Contains(open, k.Key) {
+			open = append(open, k.Key)
+		}
+		// Of one entered without category, the category YNAB gave it.
+		if !done || k.Spend.CategoryID == "" && k.Spend.Amount != 0 {
+			read = true
+		}
+		if since == "" || date < since {
+			since = date
+		}
+	}
+	byID := map[string]ynab.TransactionDetail{}
+	if !read {
+		return entered, byID, nil
+	}
+	res, err := r.c.GetTransactionsByAccount(r.a.ctx, r.plan, acc.ID, ynab.TransactionFilter{SinceDate: since})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, t := range res.Transactions {
+		byID[t.ID] = t
+	}
+	used := map[string]bool{}
+	recovered := false
+	for _, key := range open {
+		amount, date, _ := keyParts(key)
+		for _, t := range res.Transactions {
+			if id := adjusted[key]; id != "" && t.ID == id && !t.Deleted && t.Cleared != "uncleared" {
+				used[t.ID], entered[key] = true, t.ID
+				break
+			}
+			if t.Deleted || used[t.ID] || linked[t.ID] {
+				continue
+			}
+			if t.ImportID == nil && t.Cleared != "uncleared" && t.Amount == amount && t.Date == date {
+				used[t.ID], entered[key] = true, t.ID
+				break
+			}
+		}
+		if id, ok := entered[key]; ok {
+			links[id], recovered = withHeld(links[id], key), true
+		}
+	}
+	// What was found is kept: the booking may not be fetched again.
+	if recovered {
+		if err := r.saveLinks(acc, links); err != nil {
+			return nil, nil, err
+		}
+	}
+	return entered, byID, nil
 }

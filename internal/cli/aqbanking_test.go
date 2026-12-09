@@ -217,8 +217,9 @@ func TestSyncAqbanking(t *testing.T) {
 	if !errors.Is(err, ynab.ErrDryRun) {
 		t.Fatalf("err = %v", err)
 	}
-	if want := `"import_id": "AQB:-12500:2026-12-02:` + idHash("REWE Markt", "REWE Markt, Berlin") + `:1"`; !strings.Contains(out, want) {
-		t.Errorf("dry run lacks %s:\n%s", want, out)
+	// Mode rules: entered without import id, so YNAB matches nothing.
+	if !strings.Contains(out, `"amount": -12500`) || strings.Contains(out, `"import_id"`) {
+		t.Errorf("dry run lacks the booking, or holds an import id:\n%s", out)
 	}
 	if strings.Contains(out, "-4990") {
 		t.Errorf("booking of the unmapped card imported:\n%s", out)
@@ -412,9 +413,12 @@ func TestSetup(t *testing.T) {
 		"n", // do not fetch again
 		"1", // Giro goes to Checking
 		"3", // the card to none
+		"1", // mode rules
 		"y", // approve
 		"3", // match days
 		"",  // adjust planned
+		"",  // exact days
+		"",  // reservations
 		"",  // tolerance
 		"-", // no memo key
 		"n", // no estimates
@@ -467,23 +471,23 @@ func TestSetupFirstLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	answers := strings.Join([]string{
-		"2",                         // plan: none
-		"y",                         // set up the sync
-		"",                          // bank code: Postbank
-		"",                          // server: Postbank
-		"maxmuster",                 // Postbank ID
-		"",                          // customer id: the same
-		"y",                         // run adduser
-		"y",                         // run getsysid
-		"1",                         // TAN method BestSign, selected already
-		"Pixel 8",                   // TAN medium
-		"y",                         // run setTanMediumId
-		"y",                         // run getaccounts
-		"n",                         // skip getaccsepa
-		"1",                         // giro to Checking, which AqBanking fetches no bookings of
-		"y",                         // set preferCamtDownload, which does not help here
-		"3",                         // card to none
-		"", "", "", "", "-", "", "", // matching as it is
+		"2",                                     // plan: none
+		"y",                                     // set up the sync
+		"",                                      // bank code: Postbank
+		"",                                      // server: Postbank
+		"maxmuster",                             // Postbank ID
+		"",                                      // customer id: the same
+		"y",                                     // run adduser
+		"y",                                     // run getsysid
+		"1",                                     // TAN method BestSign, selected already
+		"Pixel 8",                               // TAN medium
+		"y",                                     // run setTanMediumId
+		"y",                                     // run getaccounts
+		"n",                                     // skip getaccsepa
+		"1",                                     // giro to Checking, which AqBanking fetches no bookings of
+		"y",                                     // set preferCamtDownload, which does not help here
+		"3",                                     // card to none
+		"", "", "", "", "", "", "", "-", "", "", // matching as it is
 		"n", "n", // no dry run, no timer
 	}, "\n") + "\n"
 	t.Setenv(envBaseURL, newFakeServer(t, &fakeAPI{t: t})+"/v1")

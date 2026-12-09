@@ -71,6 +71,32 @@ accounts:
 			t.Errorf("%q: no error", bad)
 		}
 	}
+	// ynab_match_days of earlier versions is planned.exact_days.
+	if s, err := loadSyncSettings(writeConfig(t, "ynab_match_days: 7\n"), true); err != nil || s.Planned.ExactDays != 7 {
+		t.Errorf("ynab_match_days: %v, %d", err, s.Planned.ExactDays)
+	}
+	// The settings shown for mode plain load again.
+	plain, err := loadSyncSettings(writeConfig(t, "mode: plain\n"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown, err := showSettings(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSyncSettings(writeConfig(t, string(shown)), true); err != nil || strings.Contains(string(shown), "match_days") {
+		t.Errorf("shown settings of mode plain: %v\n%s", err, shown)
+	}
+	mixed, err := loadSyncSettings(writeConfig(t, "mode: plain\nplanned:\n  tolerance: 5\naccounts:\n  Card:\n    mode: rules\n"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shown, err := showSettings(mixed); err != nil || !strings.Contains(string(shown), "tolerance: 5") {
+		t.Errorf("shown settings of an account by rules lost: %v\n%s", err, shown)
+	}
+	if _, err := loadSyncSettings(writeConfig(t, "mode: plain\nynab_match_days: 7\n"), true); err == nil {
+		t.Errorf("ynab_match_days with mode plain: no error")
+	}
 }
 
 func TestSyncShowConfig(t *testing.T) {
