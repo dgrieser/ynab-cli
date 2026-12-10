@@ -415,14 +415,14 @@ func TestSetup(t *testing.T) {
 		"3", // the card to none
 		"1", // mode rules
 		"y", // approve
-		"3", // match days
 		"",  // adjust planned
-		"",  // exact days
 		"",  // reservations
+		"n", // no estimates
+		"3", // match days
+		"",  // exact days
 		"",  // tolerance
 		"-", // no memo key
-		"n", // no estimates
-		"n", // no dry run
+		"3", // first sync: skip
 		"n", // no timer
 	}, "\n") + "\n"
 	srv := newFakeServer(t, &fakeAPI{t: t})
@@ -471,24 +471,24 @@ func TestSetupFirstLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	answers := strings.Join([]string{
-		"2",                                     // plan: none
-		"y",                                     // set up the sync
-		"",                                      // bank code: Postbank
-		"",                                      // server: Postbank
-		"maxmuster",                             // Postbank ID
-		"",                                      // customer id: the same
-		"y",                                     // run adduser
-		"y",                                     // run getsysid
-		"1",                                     // TAN method BestSign, selected already
-		"Pixel 8",                               // TAN medium
-		"y",                                     // run setTanMediumId
-		"y",                                     // run getaccounts
-		"n",                                     // skip getaccsepa
-		"1",                                     // giro to Checking, which AqBanking fetches no bookings of
-		"y",                                     // set preferCamtDownload, which does not help here
-		"3",                                     // card to none
-		"", "", "", "", "", "", "", "-", "", "", // matching as it is
-		"n", "n", // no dry run, no timer
+		"2",                                         // plan: none
+		"y",                                         // set up the sync
+		"",                                          // bank code: Postbank
+		"",                                          // server: Postbank
+		"maxmuster",                                 // Postbank ID
+		"",                                          // customer id: the same
+		"y",                                         // run adduser
+		"y",                                         // run getsysid
+		"1",                                         // TAN method BestSign, selected already
+		"Pixel 8",                                   // TAN medium
+		"y",                                         // run setTanMediumId
+		"y",                                         // run getaccounts
+		"n",                                         // skip getaccsepa
+		"1",                                         // giro to Checking, which AqBanking fetches no bookings of
+		"y",                                         // set preferCamtDownload, which does not help here
+		"3",                                         // card to none
+		"", "", "", "", "", "", "", "", "-", "", "", // matching as it is
+		"3", "n", // first sync: skip, no timer
 	}, "\n") + "\n"
 	t.Setenv(envBaseURL, newFakeServer(t, &fakeAPI{t: t})+"/v1")
 	t.Setenv(envToken, "test-token")

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/mittwald/cli-kit/pick"
+	"github.com/mittwald/cli-kit/theme"
 	"golang.org/x/term"
 )
 
@@ -25,8 +26,20 @@ type asker interface {
 	Secret(prompt string) (string, error)
 	// Confirm asks a yes-or-no question.
 	Confirm(prompt string, def bool) (bool, error)
-	// Choose asks for one of options and returns its index.
+	// Choose asks for one of options and returns its index. An option
+	// "name: what it does" shows its name, and what it does beside it.
 	Choose(title string, options []string, initial int) (int, error)
+	// Switches asks several yes-or-no questions at once.
+	Switches(title string, labels []string, values []bool) ([]bool, error)
+}
+
+// optionParts splits an option into its name and what it does.
+func optionParts(o string) (string, string) {
+	name, desc, ok := strings.Cut(o, ": ")
+	if !ok {
+		return o, ""
+	}
+	return name, desc
 }
 
 // termAsker asks with the prompts of cli-kit on a terminal.
@@ -39,13 +52,27 @@ func (t termAsker) wrap(err error) error {
 	return err
 }
 
+// keep writes an answered prompt back on screen, as the prompt erases
+// itself: the question, and the answer in the style of a name.
+func (t termAsker) keep(prompt, answer string) {
+	check := theme.Active().Success.For(t.out).Paint("✓")
+	_, _ = fmt.Fprintf(t.out, "%s %s %s\n", check, pick.Prompt(t.out, strings.TrimSuffix(prompt, ":")+":", ""), pick.Name(t.out, answer))
+}
+
 func (t termAsker) Ask(prompt, def string) (string, error) {
 	v, err := pick.Input(t.in, t.out, pick.InputOptions{Prompt: prompt + ": ", Value: def})
-	return strings.TrimSpace(v), t.wrap(err)
+	v = strings.TrimSpace(v)
+	if err == nil {
+		t.keep(prompt, v)
+	}
+	return v, t.wrap(err)
 }
 
 func (t termAsker) Secret(prompt string) (string, error) {
 	v, err := pick.Input(t.in, t.out, pick.InputOptions{Prompt: prompt + ": ", Secret: true})
+	if err == nil {
+		t.keep(prompt, strings.Repeat("•", min(len(v), 8)))
+	}
 	return v, t.wrap(err)
 }
 
@@ -54,18 +81,43 @@ func (t termAsker) Confirm(prompt string, def bool) (bool, error) {
 	if def {
 		initial = 0
 	}
-	i, err := pick.Select(t.in, t.out, pick.Options{Title: prompt,
+	i, err := pick.Select(t.in, t.out, pick.Options{Title: prompt, Compact: true,
 		Items: []pick.Item{{Cells: []string{"yes"}}, {Cells: []string{"no"}}}, Initial: initial})
+	if err == nil {
+		t.keep(prompt, map[bool]string{true: "yes", false: "no"}[i == 0])
+	}
 	return i == 0, t.wrap(err)
 }
 
 func (t termAsker) Choose(title string, options []string, initial int) (int, error) {
 	items := make([]pick.Item, len(options))
 	for i, o := range options {
-		items[i] = pick.Item{Cells: []string{o}}
+		name, desc := optionParts(o)
+		items[i] = pick.Item{Cells: []string{name, desc}}
 	}
-	i, err := pick.Select(t.in, t.out, pick.Options{Title: title, Items: items, Initial: initial})
+	th := theme.Active()
+	i, err := pick.Select(t.in, t.out, pick.Options{Title: title, Items: items, Initial: initial,
+		CellStyles: []theme.Style{th.Subject, th.Muted}})
+	if err == nil {
+		name, _ := optionParts(options[i])
+		t.keep(title, name)
+	}
 	return i, t.wrap(err)
+}
+
+func (t termAsker) Switches(title string, labels []string, values []bool) ([]bool, error) {
+	toggles := make([]pick.Toggle, len(labels))
+	for i, l := range labels {
+		toggles[i] = pick.Toggle{Label: l, Value: values[i]}
+	}
+	got, err := pick.Toggles(t.in, t.out, pick.ToggleOptions{Title: title, Toggles: toggles})
+	if err != nil {
+		return values, t.wrap(err)
+	}
+	for i, l := range labels {
+		t.keep(l, map[bool]string{true: "yes", false: "no"}[got[i]])
+	}
+	return got, nil
 }
 
 // lineAsker asks line by line, for input or output that is not a terminal.
@@ -163,4 +215,16 @@ func (l *lineAsker) Choose(title string, options []string, initial int) (int, er
 		}
 		_, _ = fmt.Fprintf(l.out, "Give a number from 1 to %d.\n", len(options))
 	}
+}
+
+func (l *lineAsker) Switches(_ string, labels []string, values []bool) ([]bool, error) {
+	out := make([]bool, len(labels))
+	for i, label := range labels {
+		v, err := l.Confirm(label+"?", values[i])
+		if err != nil {
+			return nil, err
+		}
+		out[i] = v
+	}
+	return out, nil
 }

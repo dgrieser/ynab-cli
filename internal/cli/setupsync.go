@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mittwald/cli-kit/pick"
+
 	"github.com/goccy/go-yaml"
 	"github.com/mittwald/cli-kit/secret"
 
@@ -67,17 +69,17 @@ func (s *setup) stepSync(ctx context.Context) error {
 	if ok, err := s.bankUser(ctx, q); err != nil || !ok {
 		return err
 	}
-	cards, err := s.mapAccounts(ctx, q, &cfg)
+	synced, err := s.mapAccounts(ctx, q, &cfg)
 	if err != nil {
 		return err
 	}
-	if err := s.matching(&cfg, cards); err != nil {
+	if err := s.matching(&cfg, synced); err != nil {
 		return err
 	}
 	if err := s.saveSync(path, cfg); err != nil {
 		return err
 	}
-	if err := s.tryDryRun(ctx); err != nil {
+	if err := s.tryDryRun(ctx, cfg); err != nil {
 		return err
 	}
 	return s.stepSystemd(ctx, path, &cfg)
@@ -483,19 +485,28 @@ func (s *setup) tanMedium(ctx context.Context, q *aqbanking, u *aqUser) error {
 
 // mapAccounts asks which YNAB account each bank account goes to; it returns
 // whether a credit card is among those mapped.
-func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings) (bool, error) {
+// syncedAccount is a YNAB account bookings go to, and whether those are of
+// a card.
+type syncedAccount struct {
+	name string
+	card bool
+}
+
+func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings) ([]syncedAccount, error) {
 	s.section("3c. Accounts")
+	done := pick.Status(s.w, "Reading the accounts of AqBanking…")
 	accs, err := q.accounts(ctx)
+	done()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(accs) == 0 {
 		s.say("AqBanking has no accounts yet: run the steps of 3b again with 'ynab setup'.")
-		return false, nil
+		return nil, nil
 	}
 	ynabAccs, err := s.a.accounts()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var open []ynab.Account
 	for _, a := range ynabAccs {
@@ -506,7 +517,7 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 	if cfg.Aqbanking.Accounts == nil {
 		cfg.Aqbanking.Accounts = map[string]string{}
 	}
-	cards := false
+	var synced []syncedAccount
 	for _, acc := range accs {
 		label := acc.ID()
 		if acc.Name != "" {
@@ -525,7 +536,7 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 		i, err := s.q.Choose(fmt.Sprintf("Bank account %s, a %s account: which YNAB account do its bookings go to?",
 			label, acc.kindLabel()), options, initial)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		for key := range cfg.Aqbanking.Accounts {
 			if aqAccountMatches(acc, key) {
@@ -538,7 +549,7 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 		a := open[i]
 		ok, err := s.offersBookings(ctx, q, acc)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if !ok {
 			s.say("AqBanking offers no bookings of %s, and a sync with it would import nothing:", acc.ID())
@@ -547,22 +558,30 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 			continue
 		}
 		cfg.Aqbanking.Accounts[acc.ID()] = a.Name
-		if acc.Kind() == "card" {
-			cards = true
+		found := false
+		for k := range synced {
+			if synced[k].name == a.Name {
+				synced[k].card, found = synced[k].card || acc.Kind() == "card", true
+			}
+		}
+		if !found {
+			synced = append(synced, syncedAccount{name: a.Name, card: acc.Kind() == "card"})
 		}
 		if a.DirectImportLinked {
 			s.say("YNAB links %s to the bank. Unlink it in YNAB (account settings, Unlink),", a.Name)
 			s.say("or both import its bookings.")
 		}
 	}
-	return cards, nil
+	return synced, nil
 }
 
 // offersBookings tells whether AqBanking fetches the bookings of acc. Where
 // it does not, it offers to set the flag preferCamtDownload, which banks such
 // as Postbank want: they send the bookings of a current account only as camt.
 func (s *setup) offersBookings(ctx context.Context, q *aqbanking, acc aqAccount) (bool, error) {
+	done := pick.Status(s.w, "Checking what AqBanking fetches of "+acc.ID()+"…")
 	ok, err := q.fetchesTransactions(ctx, acc)
+	done()
 	if err != nil || ok || acc.Kind() == "card" {
 		return ok, err
 	}
@@ -575,10 +594,11 @@ func (s *setup) offersBookings(ctx context.Context, q *aqbanking, acc aqAccount)
 	return q.fetchesTransactions(ctx, acc)
 }
 
-// matching asks how bookings are matched to what is planned.
-func (s *setup) matching(cfg *syncSettings, cards bool) error {
+// matching asks how bookings are matched to what is planned: for all
+// accounts, but the statements of each card.
+func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 	s.section("3d. Matching")
-	s.say("Enter keeps the value in brackets. 'ynab transactions sync --help' explains all settings.")
+	s.hint("Enter keeps the value shown. 'ynab transactions sync --help' explains all settings.")
 	modes := []string{
 		"rules: sync matches bookings itself, to planned and scheduled transactions and reservations, by the rules asked next",
 		"plain: bookings go in as from a file; YNAB matches them and applies its rename rules, sync does nothing else",
@@ -591,10 +611,10 @@ func (s *setup) matching(cfg *syncSettings, cards bool) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Approved, err = s.q.Confirm("Approve imported bookings right away (else they wait for review)?", cfg.Approved); err != nil {
-		return err
-	}
 	if i == 1 {
+		if cfg.Approved, err = s.q.Confirm("Approve imported bookings right away (else they wait for review)?", cfg.Approved); err != nil {
+			return err
+		}
 		// The settings of mode rules go back to their defaults: mode plain
 		// takes none of them.
 		def := defaultSyncSettings()
@@ -618,24 +638,28 @@ func (s *setup) matching(cfg *syncSettings, cards bool) error {
 		return cfg.check()
 	}
 	cfg.Mode = modeRules
-	if cfg.MatchDays, err = s.askInt("How many days may a booking and the planned transaction it stands for be apart?", cfg.MatchDays, 0); err != nil {
+	on, err := s.q.Switches("What should sync do?", []string{
+		"Approve bookings right away (else they wait for review)",
+		"Planned transactions take the amount and date the bank booked",
+		"Enter what the bank only reserved, uncleared",
+		"Bookings use up estimates (outflows marked as such)",
+	}, []bool{cfg.Approved, cfg.Planned.Adjust, cfg.Reservations.Enabled, cfg.Estimates.Enabled})
+	if err != nil {
 		return err
 	}
-	if cfg.Planned.Adjust, err = s.q.Confirm("Let planned transactions take the amount and date the bank booked?", cfg.Planned.Adjust); err != nil {
+	cfg.Approved, cfg.Planned.Adjust, cfg.Reservations.Enabled, cfg.Estimates.Enabled = on[0], on[1], on[2], on[3]
+	if cfg.MatchDays, err = s.askInt("Days a booking and the planned transaction it stands for may be apart", cfg.MatchDays, 0); err != nil {
 		return err
 	}
-	if cfg.Planned.ExactDays, err = s.askInt("How many days may a booking and an open transaction of the same amount, of any payee, be apart?", cfg.Planned.ExactDays, 0); err != nil {
-		return err
-	}
-	if cfg.Reservations.Enabled, err = s.q.Confirm("Enter what the bank has only reserved as uncleared transactions?", cfg.Reservations.Enabled); err != nil {
+	if cfg.Planned.ExactDays, err = s.askInt("Days a booking and an open transaction of its amount, any payee, may be apart", cfg.Planned.ExactDays, 0); err != nil {
 		return err
 	}
 	if cfg.Planned.Adjust {
-		if cfg.Planned.Tolerance, err = s.askInt("By how many percent may the booked amount differ from the planned one?", cfg.Planned.Tolerance, 0); err != nil {
+		if cfg.Planned.Tolerance, err = s.askInt("Percent the booked amount may differ from the planned one", cfg.Planned.Tolerance, 0); err != nil {
 			return err
 		}
 	}
-	key, err := s.q.Ask(`Memo key that picks out the booking of a planned transaction, as in "match: Aral|Shell" ("-" for none)`, orDash(cfg.Memo.Key))
+	key, err := s.q.Ask(`Memo key that picks out bookings, as in "match: Aral|Shell" ("-" for none)`, orDash(cfg.Memo.Key))
 	if err != nil {
 		return err
 	}
@@ -643,22 +667,19 @@ func (s *setup) matching(cfg *syncSettings, cards bool) error {
 		cfg.Memo.Key = ""
 	}
 	if cfg.Memo.Key != "" {
-		if cfg.Memo.Tolerance, err = s.askInt("By how many percent may the amount differ for a booking picked out so?", cfg.Memo.Tolerance, 0); err != nil {
+		if cfg.Memo.Tolerance, err = s.askInt("Percent the amount may differ for a booking the memo key picks out", cfg.Memo.Tolerance, 0); err != nil {
 			return err
 		}
 	}
-	if cfg.Estimates.Enabled, err = s.q.Confirm("Use estimates: outflows marked as such, used up by the bookings that come?", cfg.Estimates.Enabled); err != nil {
-		return err
-	}
 	if cfg.Estimates.Enabled {
-		colors := []string{"red", "orange", "yellow", "green", "blue", "purple", "none: only memo words"}
+		colors := []string{"red", "orange", "yellow", "green", "blue", "purple", "none: memo words only"}
 		initial := len(colors) - 1
 		for i, c := range colors {
 			if c == cfg.Estimates.Flag {
 				initial = i
 			}
 		}
-		i, err := s.q.Choose("Which flag marks an estimate? (Memo words such as \"Schätzung\" mark one too.)", colors, initial)
+		i, err := s.q.Choose("Which flag marks an estimate?", colors, initial)
 		if err != nil {
 			return err
 		}
@@ -666,19 +687,181 @@ func (s *setup) matching(cfg *syncSettings, cards bool) error {
 		if i == len(colors)-1 {
 			cfg.Estimates.Flag = ""
 		}
+		words, err := s.q.Ask(`Memo words that mark an estimate, comma-separated ("-" for none)`, orDash(strings.Join(cfg.Estimates.MemoWords, ", ")))
+		if err != nil {
+			return err
+		}
+		cfg.Estimates.MemoWords = nil
+		for _, w := range strings.Split(words, ",") {
+			if w = strings.TrimSpace(w); w != "" && w != "-" {
+				cfg.Estimates.MemoWords = append(cfg.Estimates.MemoWords, w)
+			}
+		}
+		if cfg.Estimates.Flag == "" && len(cfg.Estimates.MemoWords) == 0 {
+			s.say("Neither a flag nor memo words mark an estimate: estimates are off.")
+			cfg.Estimates.Enabled = false
+		}
 	}
-	if cards {
-		if cfg.Cards.StatementDay, err = s.askInt("On which day of the month do the card statements close (where the bank does not say)?", cfg.Cards.StatementDay, 1); err != nil {
+	if err := cfg.check(); err != nil {
+		return err
+	}
+	// Each card has its statements.
+	for _, acc := range synced {
+		if !acc.card {
+			continue
+		}
+		s.say("")
+		s.say("Card %s", pick.Name(s.w, acc.name))
+		eff, err := cfg.forAccount(acc.name)
+		if err != nil {
 			return err
 		}
-		if cfg.Cards.PaymentDays, err = s.askInt("How many days after a statement is its payment planned at most?", cfg.Cards.PaymentDays, 1); err != nil {
+		if eff.Mode == modePlain {
+			continue
+		}
+		if err := s.cardMatching(&eff); err != nil {
 			return err
 		}
-		if cfg.Cards.PaymentOffsetDays, err = s.askInt("How many days after a statement does the bank take its payment (0: leave the planned date)?", cfg.Cards.PaymentOffsetDays, 0); err != nil {
+		if cfg.Accounts == nil {
+			cfg.Accounts = map[string]any{}
+		}
+		key := acc.name
+		for k := range cfg.Accounts {
+			if strings.EqualFold(k, acc.name) {
+				key = k
+			}
+		}
+		sec, err := accountSection(*cfg, eff, cfg.Accounts[key])
+		if err != nil {
 			return err
+		}
+		if len(sec) == 0 {
+			delete(cfg.Accounts, key)
+		} else {
+			cfg.Accounts[key] = sec
+		}
+		if _, err := cfg.forAccount(key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cardMatching asks when the statements of a card close and are paid.
+func (s *setup) cardMatching(cfg *syncSettings) error {
+	var err error
+	if cfg.Cards.StatementDay, err = s.askInt("Day of the month the statements close (where the bank does not say)", cfg.Cards.StatementDay, 1); err != nil {
+		return err
+	}
+	if cfg.Cards.PaymentDays, err = s.askInt("Days after a statement its payment is planned at most", cfg.Cards.PaymentDays, 1); err != nil {
+		return err
+	}
+	if cfg.Cards.PaymentOffsetDays, err = s.askInt("Days after a statement the bank takes its payment (0: keep the planned date)", cfg.Cards.PaymentOffsetDays, 0); err != nil {
+		return err
+	}
+	if cfg.Cards.CreatePayments, err = s.q.Confirm("Plan the payment of a statement where none is planned?", cfg.Cards.CreatePayments); err != nil {
+		return err
+	}
+	if cfg.Cards.CreatePayments {
+		accs, err := s.a.accounts()
+		if err != nil {
+			return err
+		}
+		options := []string{"latest: the account that paid the card last"}
+		initial := 0
+		for _, a := range accs {
+			if a.Closed || a.Deleted {
+				continue
+			}
+			options = append(options, a.Name)
+			if strings.EqualFold(a.Name, cfg.Cards.PaymentAccount) {
+				initial = len(options) - 1
+			}
+		}
+		i, err := s.q.Choose("Which account pays the card?", options, initial)
+		if err != nil {
+			return err
+		}
+		cfg.Cards.PaymentAccount = ""
+		if i > 0 {
+			cfg.Cards.PaymentAccount = options[i]
 		}
 	}
 	return cfg.check()
+}
+
+// matchingKeys are the settings setup asks for each card.
+var matchingKeys = []string{"cards.statement_day", "cards.payment_days", "cards.payment_offset_days",
+	"cards.create_payments", "cards.payment_account"}
+
+// accountSection is the section of an account under accounts with the
+// settings eff of it: old, but for the settings asked, which it holds where
+// they differ from those of all accounts in top. One by mode plain holds no
+// settings of mode rules.
+func accountSection(top, eff syncSettings, old any) (map[string]any, error) {
+	toMap := func(v any) (map[string]any, error) {
+		data, err := yaml.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		m := map[string]any{}
+		return m, yaml.Unmarshal(data, &m)
+	}
+	top.Accounts, eff.Accounts = nil, nil
+	tm, err := toMap(top)
+	if err != nil {
+		return nil, err
+	}
+	em, err := toMap(eff)
+	if err != nil {
+		return nil, err
+	}
+	sec := map[string]any{}
+	if old != nil {
+		if sec, err = toMap(old); err != nil {
+			return nil, err
+		}
+	}
+	get := func(m map[string]any, path string) (any, bool) {
+		parts := strings.Split(path, ".")
+		for _, p := range parts[:len(parts)-1] {
+			sub, ok := m[p].(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			m = sub
+		}
+		v, ok := m[parts[len(parts)-1]]
+		return v, ok
+	}
+	for _, path := range matchingKeys {
+		parts := strings.Split(path, ".")
+		parent := sec
+		if len(parts) == 2 {
+			sub, ok := sec[parts[0]].(map[string]any)
+			if !ok {
+				sub = map[string]any{}
+			}
+			sec[parts[0]], parent = sub, sub
+		}
+		key := parts[len(parts)-1]
+		ev, _ := get(em, path)
+		tv, _ := get(tm, path)
+		if fmt.Sprint(ev) == fmt.Sprint(tv) {
+			delete(parent, key)
+		} else {
+			parent[key] = ev
+		}
+		if len(parts) == 2 && len(parent) == 0 {
+			delete(sec, parts[0])
+		}
+	}
+	if eff.Mode == modePlain {
+		for _, k := range rulesKeys {
+			delete(sec, k)
+		}
+	}
+	return sec, nil
 }
 
 func orDash(s string) string {
@@ -791,13 +974,31 @@ func diffYAML(cur, def any) (any, bool) {
 }
 
 // tryDryRun offers a dry run of the sync.
-func (s *setup) tryDryRun(ctx context.Context) error {
-	s.section("3e. Try it")
-	s.say("A dry run fetches the bookings and shows what sync would import and change,")
-	s.say("without changing anything. AqBanking asks for your PIN.")
-	ok, err := s.q.Confirm("Do a dry run now?", true)
-	if err != nil || !ok {
+func (s *setup) tryDryRun(ctx context.Context, cfg syncSettings) error {
+	s.section("3e. First sync")
+	s.say("The first sync starts after the last transaction you reconciled. In a review, you")
+	s.say("approve each change: which transactions the bookings book, which are entered new,")
+	s.say("linked to one you pick, or ignored for good. A dry run only shows what sync would do.")
+	s.hint("AqBanking asks for your PIN.")
+	options := []string{"review: run the first sync, approving each change", "dry run: show what sync would do", "skip: not now"}
+	if cfg.Mode == modePlain {
+		options = options[1:]
+	}
+	i, err := s.q.Choose("How should the first sync go?", options, 0)
+	if err != nil {
 		return err
+	}
+	if cfg.Mode == modePlain {
+		i++
+	}
+	var extra string
+	switch i {
+	case 0:
+		extra = "--review"
+	case 1:
+		extra = "--dry-run"
+	default:
+		return nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -808,18 +1009,16 @@ func (s *setup) tryDryRun(ctx context.Context) error {
 		// a token in the environment goes over the one setup took
 		env = withoutEnv(env, envToken)
 	}
-	if err := runAttachedEnv(ctx, env, exe, s.syncArgs(s.givenTokenFile(), "--dry-run")...); err != nil {
+	if err := runAttachedEnv(ctx, env, exe, s.syncArgs(s.givenTokenFile(), extra)...); err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
 			return err
 		}
-		s.say("The dry run failed; fix what it says, then run 'ynab transactions sync --dry-run'.")
+		s.say("The sync failed; fix what it says, then run 'ynab transactions sync %s'.", extra)
 	}
 	return nil
 }
 
-// syncArgs are the arguments of ynab for a sync of the plan chosen with the
-// settings set up.
 func (s *setup) syncArgs(tokenFile string, extra ...string) []string {
 	var args []string
 	if s.plan != "" {

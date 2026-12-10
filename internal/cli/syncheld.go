@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +57,12 @@ func (r *syncRun) loadLinks(acc ynab.Account) (map[string][]string, error) {
 		}
 		for id, ids := range got {
 			for _, imp := range ids {
+				if id == ignoredLink {
+					if !slices.Contains(links[id], imp) {
+						links[id] = append(links[id], imp)
+					}
+					continue
+				}
 				links[id] = withHeld(links[id], imp)
 			}
 		}

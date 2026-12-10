@@ -13,7 +13,8 @@ func TestAqLogFilter(t *testing.T) {
 		"\n12:30 is not a log line\n" +
 		"Enter PIN: "
 	var out bytes.Buffer
-	f := &aqLogFilter{out: &out}
+	var logged []string
+	f := &aqLogFilter{out: &out, log: func(l string) { logged = append(logged, l) }}
 	// written a byte at a time, as a program may
 	for i := range len(in) {
 		if _, err := f.Write([]byte{in[i]}); err != nil {
@@ -29,5 +30,8 @@ func TestAqLogFilter(t *testing.T) {
 	}
 	if got := f.dropped.String(); strings.Count(got, "\n") != 2 || !strings.Contains(got, "jobvpp.c:81") {
 		t.Errorf("dropped = %q", got)
+	}
+	if len(logged) != 2 || !strings.HasSuffix(logged[0], "Setting supported") || !strings.HasSuffix(logged[1], "Found") {
+		t.Errorf("logged = %q", logged)
 	}
 }

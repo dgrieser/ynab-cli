@@ -63,6 +63,9 @@ type app struct {
 }
 
 // Root returns the command line.
+// verbose shows the debug notices.
+var verbose bool
+
 func Root() *cobra.Command {
 	a := &app{ctx: context.Background()}
 	root := &cobra.Command{
@@ -73,6 +76,9 @@ func Root() *cobra.Command {
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
 			a.out = cmd.OutOrStdout()
+			if verbose {
+				notice.Use(notice.New(notice.Options{Debug: true}))
+			}
 			a.ctx = cmd.Context()
 			if a.ctx == nil {
 				a.ctx = context.Background()
@@ -97,6 +103,7 @@ func Root() *cobra.Command {
 		"output format: "+format.Default.String())
 	flags.BoolVar(&a.dryRun, "dry-run", false, "print the requests that would change data instead of sending them")
 	flags.StringVar(&a.tokenFile, "token-file", "", `read the access token from this file, or "-" for stdin`)
+	flags.BoolVarP(&verbose, "verbose", "v", false, "show debug output, such as the log of AqBanking")
 	_ = root.RegisterFlagCompletionFunc("output", cobra.FixedCompletions(format.Default.Names(), cobra.ShellCompDirectiveNoFileComp))
 	_ = root.RegisterFlagCompletionFunc("plan", a.completePlans)
 	cobrax.AddColorFlag(root, "when to use color: auto, always or never")

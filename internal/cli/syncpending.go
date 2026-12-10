@@ -33,7 +33,12 @@ type pending struct {
 	Before []string `json:"before"`
 	// Adjusted are the reservations the bookings book, by import id of the
 	// booking: one cleared is booked.
-	Adjusted  map[string]string        `json:"adjusted,omitempty"`
+	Adjusted map[string]string `json:"adjusted,omitempty"`
+	// Approved are the amounts a review approved estimates to be changed
+	// to, by id of the estimate, where Reviewed: a run that entered fewer
+	// bookings may change one less far, not farther or otherwise.
+	Approved  map[string]int64         `json:"approved,omitempty"`
+	Reviewed  bool                     `json:"reviewed,omitempty"`
 	Estimates []ynab.TransactionDetail `json:"estimates"`
 	Rules     matchRules               `json:"rules"`
 	Periods   pendingPeriods           `json:"periods"`
@@ -142,6 +147,9 @@ func (r *syncRun) finishPending(acc ynab.Account) error {
 		p := periods{statementDay: pp.StatementDay, lastStatement: pp.LastStatement,
 			nextStatement: pp.NextStatement, until: pp.Until, days: pp.Days, settleDays: pp.SettleDays}
 		for _, ch := range pd.Rules.useEstimates(spends, pd.Estimates, p) {
+			if to, ok := pd.Approved[ch.Tx.ID]; pd.Reviewed && (!ok || !between(ch.Amount, ch.Tx.Amount, to)) {
+				continue // not approved by the review
+			}
 			got, err := r.c.GetTransaction(r.a.ctx, r.plan, ch.Tx.ID)
 			if ynab.IsNotFound(err) {
 				continue
@@ -256,4 +264,9 @@ func (r *syncRun) enteredBookings(acc ynab.Account, spends []keyedSpend, before 
 		}
 	}
 	return entered, byID, nil
+}
+
+// between tells whether v lies between a and b, both included.
+func between(v, a, b int64) bool {
+	return min(a, b) <= v && v <= max(a, b)
 }

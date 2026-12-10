@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,5 +128,25 @@ func TestSyncAliases(t *testing.T) {
 	}
 	if !strings.Contains(out, `"payee_name": "Kindergeld"`) {
 		t.Errorf("alias not used:\n%s", out)
+	}
+}
+
+// TestAccountSection: the section of a card holds the statement settings
+// that differ from those of all accounts, and keeps the others it had.
+func TestAccountSection(t *testing.T) {
+	top := defaultSyncSettings()
+	eff := top
+	eff.Cards.StatementDay, eff.Cards.PaymentOffsetDays = 20, 6
+	sec, err := accountSection(top, eff, map[string]any{"cards": map[string]any{"payment_days": 7}, "match_days": 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards, _ := sec["cards"].(map[string]any)
+	if fmt.Sprint(cards["statement_day"]) != "20" || fmt.Sprint(cards["payment_offset_days"]) != "6" ||
+		cards["payment_days"] != nil || fmt.Sprint(sec["match_days"]) != "3" {
+		t.Errorf("section = %v", sec)
+	}
+	if sec, _ := accountSection(top, top, nil); len(sec) != 0 {
+		t.Errorf("section of no changes = %v", sec)
 	}
 }

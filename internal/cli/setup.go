@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/mittwald/cli-kit/theme"
+
 	"github.com/mittwald/cli-kit/secret"
 	"github.com/mittwald/cli-kit/term"
 	"github.com/spf13/cobra"
@@ -87,11 +89,17 @@ func (s *setup) say(format string, args ...any) {
 }
 
 func (s *setup) section(title string) {
-	s.say("\n== %s", title)
+	s.say("\n%s", theme.Active().Title.For(s.w).Paint(title))
+}
+
+// hint writes a line of help, receding.
+func (s *setup) hint(format string, args ...any) {
+	s.say("%s", theme.Active().Muted.For(s.w).Paint(fmt.Sprintf(format, args...)))
 }
 
 func (s *setup) run(ctx context.Context) error {
-	s.say("This sets up ynab. Each step can be skipped; Esc or Ctrl-C ends it.")
+	s.say("%s", theme.Active().Title.For(s.w).Paint("ynab setup"))
+	s.hint("Each step can be skipped; Esc or Ctrl-C ends it.")
 	if err := s.stepToken(); err != nil {
 		return err
 	}

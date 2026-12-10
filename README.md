@@ -236,9 +236,20 @@ account books them.
   transactions still standing, while the period runs, and the amount due once
   it is over. Bookings the bank has not billed yet count for the next
   statement. Statements close on the days the bank names, or on
-  `cards.statement_day` (10).
+  `cards.statement_day` (10). With `cards.create_payments`, sync plans a payment where none is
+  planned: a transfer scheduled once from `cards.payment_account` (else the
+  account that paid the card last), on the day the bank takes it
+  (`cards.payment_offset_days` after the statement, else at the end of
+  `cards.payment_days`), for what the card owes. It then grows with the
+  bookings like any planned payment.
 
-`--dry-run` lists every change without making it.
+`--dry-run` lists every change without making it. `--review` (mode rules)
+starts after the last transaction you reconciled and asks before each change:
+which transactions the bookings book, which are entered from a schedule, and
+for each new booking whether to enter it, let a transaction you pick take it,
+or ignore it for good (kept in the links file). Estimate changes,
+reservations and card payments are asked too. `ynab setup` offers it for the
+first sync, so nothing is entered twice when the regular syncs start.
 
 ### Settings
 
@@ -291,6 +302,8 @@ cards:
   settle_payments: true # set the planned payments to what the card owes
   unbilled_to_next: true
   payment_offset_days: 0 # move scheduled payments to this many days after the statement; 0 leaves them
+  create_payments: false # plan the payment of a statement where none is planned
+  payment_account: ""   # the account that pays the card; "" for the one that paid it last
 reservations:
   enabled: true         # enter what the bank has only reserved, uncleared
   memo: "Vorgemerkt: "  # starts their memo: sync knows its own by it

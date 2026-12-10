@@ -141,6 +141,13 @@ type cardSettings struct {
 	// its payment: sync moves the planned payment of a statement there, or
 	// to the next working day; 0 leaves its date as it is.
 	PaymentOffsetDays int `yaml:"payment_offset_days"`
+	// CreatePayments plans the payment of a statement where none is
+	// planned: once from PaymentAccount, on the day of the payment, for
+	// what the card owes; settling makes it grow with the bookings after.
+	CreatePayments bool `yaml:"create_payments"`
+	// PaymentAccount is the YNAB account that pays the card; "" for the
+	// one that paid it last.
+	PaymentAccount string `yaml:"payment_account"`
 }
 
 type reservationSettings struct {

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mittwald/cli-kit/term"
+
 	"github.com/mittwald/cli-kit/notice"
 	"github.com/spf13/cobra"
 
@@ -54,7 +56,7 @@ type cardStatement struct {
 func (a *app) transactionsSyncCommand() *cobra.Command {
 	var (
 		since, input, config string
-		showConfig           bool
+		showConfig, review   bool
 		flagged              syncSettings
 	)
 	cmd := &cobra.Command{
@@ -135,7 +137,10 @@ bank booked:
                          days the bank names, or on cards.statement_day.
                          With cards.payment_offset_days, a scheduled payment
                          moves to that many days after the statement, or the
-                         working day after.
+                         working day after. With cards.create_payments, a
+                         statement without a planned payment gets one:
+                         scheduled once from cards.payment_account (else the
+                         account that paid the card last), on that day.
 
 The settings come from the file sync.yaml in the configuration directory
 (~/.config/ynab-cli), or from --config or $YNAB_SYNC_CONFIG. Its section
@@ -144,6 +149,10 @@ accounts holds settings of single YNAB accounts. The flags override both.
 
 Card accounts are synced first, so their payments are set before the
 current account books them. --dry-run shows every change without making it.
+--review (mode rules) starts after the last transaction reconciled and asks
+before each change: which transactions the bookings book, and for each new
+booking whether to enter it, let a transaction you pick take it, or ignore it
+for good; 'ynab setup' offers it for the first sync.
 
 Do not sync an account YNAB links to the bank: both would import its
 bookings.`,
@@ -232,7 +241,15 @@ bookings.`,
 			if input == "" && cfg.Fetcher == fetcherAqbanking {
 				prefix = aqbankingPrefix
 			}
-			return a.syncAccounts(f, prefix, from, cfg, override)
+			var rv *reviewer
+			if review {
+				var q asker = newLineAsker(cmd.InOrStdin(), a.out)
+				if term.Interactive(os.Stdin, os.Stdout) {
+					q = termAsker{in: os.Stdin, out: os.Stdout}
+				}
+				rv = &reviewer{q: q}
+			}
+			return a.syncAccounts(f, prefix, from, cfg, override, rv)
 		},
 	}
 	flags := cmd.Flags()
@@ -240,6 +257,7 @@ bookings.`,
 	flags.StringVar(&input, "input", "", "read the bookings from this output of 'ynab-fints fetch' instead of fetching them")
 	flags.StringVar(&config, "config", "", "read the settings from this file (default: sync.yaml in ~/.config/ynab-cli)")
 	flags.BoolVar(&showConfig, "show-config", false, "print the settings and exit")
+	flags.BoolVar(&review, "review", false, "mode rules: ask before each change, from the last transaction reconciled on, as for a first sync")
 	d := defaultSyncSettings()
 	flags.StringVar(&flagged.Fetcher, "fetcher", d.Fetcher, `"aqbanking", or a program that prints what 'ynab-fints fetch' prints (fetcher)`)
 	flags.BoolVar(&flagged.Approved, "approved", d.Approved, "approve the bookings instead of leaving them for review (approved)")

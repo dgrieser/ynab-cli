@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dgrieser/ynab-cli/internal/ynab"
 )
@@ -788,5 +791,131 @@ func TestSyncRules(t *testing.T) {
 	}
 	if _, err := os.Stat(advPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("schedules to advance not removed: %v", err)
+	}
+}
+
+// TestSyncCardCreatesPayment: with cards.create_payments, a statement without
+// a planned payment gets one, scheduled once from the paying account on the
+// day the bank takes it, for what the card owes.
+func TestSyncCardCreatesPayment(t *testing.T) {
+	now = func() time.Time { return time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { now = time.Now })
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "cards:\n  create_payments: true\n  payment_account: Checking\n  payment_offset_days: 6\n"))
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-12-01","until":"2026-12-12","accounts":[
+		{"id":"5415","kind":"card","name":"Card","ynab_account":"savings",
+		 "statement":{"last_statement":"2026-12-10","next_statement":"2027-01-10"},"bookings":[]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/accounts/"+savingsID+"/transactions"):
+			return `{"transactions":[],"server_knowledge":1}`, true
+		case method == "GET" && strings.HasSuffix(path, "/scheduled_transactions"):
+			return `{"scheduled_transactions":[],"server_knowledge":1}`, true
+		}
+		return "", false
+	}}
+	out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	for _, want := range []string{"/scheduled_transactions\n", `"account_id": "` + checkingID + `"`,
+		`"date": "2026-12-16"`, `"amount": -5000`, `"payee_id": "` + transferID + `"`, `"frequency": "never"`,
+		`"memo": "Abrechnung 10.12."`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %s:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "POST ") != 1 {
+		t.Errorf("more than the one payment:\n%s", out)
+	}
+	// Paid already: none planned.
+	paid := api.extra
+	api.extra = func(method, path string) (string, bool) {
+		if method == "GET" && strings.HasSuffix(path, "/accounts/"+savingsID+"/transactions") {
+			return `{"transactions":[{"id":"p","date":"2026-12-11","amount":5000,"cleared":"cleared","account_id":"` + savingsID + `",
+				"transfer_account_id":"` + checkingID + `","subtransactions":[]}],"server_knowledge":1}`, true
+		}
+		return paid(method, path)
+	}
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) && err != nil {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if strings.Contains(out, `"date": "2026-12-16"`) {
+		t.Errorf("paid statement got a payment:\n%s", out)
+	}
+	// A monthly transfer into the card pays it too.
+	api.extra = func(method, path string) (string, bool) {
+		if method == "GET" && strings.HasSuffix(path, "/scheduled_transactions") {
+			return `{"scheduled_transactions":[{"id":"m","date_first":"2026-11-15","date_next":"2026-12-15","frequency":"monthly",
+				"amount":-5000,"account_id":"` + checkingID + `","transfer_account_id":"` + savingsID + `","deleted":false}],"server_knowledge":1}`, true
+		}
+		return paid(method, path)
+	}
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) && err != nil {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if strings.Contains(out, "/scheduled_transactions\n") {
+		t.Errorf("monthly payment duplicated:\n%s", out)
+	}
+}
+
+// TestSyncReview: --review starts after the last transaction reconciled,
+// asks which matches to make, and for a new booking whether to enter it,
+// ignore it or let a transaction picked take it.
+func TestSyncReview(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-11-25","until":"2026-12-17","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-16","amount":-92500,"payee":"Stadtwerke Luebbecke","memo":"Abschlag"},
+			{"date":"2026-12-05","amount":-500,"payee":"Kiosk","memo":""},
+			{"date":"2026-12-06","amount":-300,"payee":"Baecker","memo":""},
+			{"date":"2026-12-01","amount":-700,"payee":"Old","memo":""}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
+			return `{"transactions":[
+				{"id":"rec","date":"2026-12-02","amount":-1000,"cleared":"reconciled","payee_name":"Miete","subtransactions":[]},
+				{"id":"stw","date":"2026-12-15","amount":-90000,"cleared":"uncleared","payee_name":"Stadtwerke","subtransactions":[]},
+				{"id":"hand","date":"2026-12-06","amount":-320,"cleared":"uncleared","payee_name":"Brot","subtransactions":[]}]}`, true
+		case method == "GET" && strings.HasSuffix(path, "/scheduled_transactions"):
+			return `{"scheduled_transactions":[]}`, true
+		}
+		return "", false
+	}}
+	srv := newFakeServer(t, api)
+	t.Setenv(envBaseURL, srv+"/v1")
+	t.Setenv(envToken, "test-token")
+	t.Setenv(envPlan, "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	root := Root()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(io.Discard)
+	// Stadtwerke: book it; Kiosk: ignore; Baecker: link to "hand".
+	root.SetIn(strings.NewReader("y\n2\n3\n"))
+	root.SetArgs([]string{"--dry-run", "tx", "sync", "--input", path, "--review"})
+	if err := root.Execute(); !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out.String())
+	}
+	got := out.String()
+	for _, want := range []string{`"id": "stw"`, `"id": "hand"`, `"amount": -300`, "link: 2026-12-06  Brot"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output lacks %s:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"POST ", "-700", "Old  "} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("output holds %s:\n%s", unwanted, got)
+		}
 	}
 }

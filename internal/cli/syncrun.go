@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,8 @@ type change struct {
 
 // syncRun holds what syncing the accounts shares.
 type syncRun struct {
+	// review asks which changes to make, with --review; nil makes all.
+	review *reviewer
 	// bankNames are the bank names of the bookings transactions of the
 	// account synced hold, by id of the transaction.
 	bankNames map[string]string
@@ -119,8 +122,8 @@ func (r *syncRun) write(fn func() error) (bool, error) {
 
 // syncAccounts imports the bookings fetched with import ids that start with
 // prefix.
-func (a *app) syncAccounts(f fetched, prefix, from string, cfg syncSettings, override func(*syncSettings)) error {
-	r := &syncRun{a: a, cfg: cfg, override: override, f: f, prefix: prefix, from: from, bookedNow: map[string]bool{}}
+func (a *app) syncAccounts(f fetched, prefix, from string, cfg syncSettings, override func(*syncSettings), review *reviewer) error {
+	r := &syncRun{a: a, cfg: cfg, override: override, f: f, prefix: prefix, from: from, bookedNow: map[string]bool{}, review: review}
 	accounts := append([]fetchedAccount(nil), f.Accounts...)
 	// Cards first: their payments are set before the current account books them.
 	sort.SliceStable(accounts, func(i, j int) bool { return accounts[i].Kind == "card" && accounts[j].Kind != "card" })
@@ -311,6 +314,34 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	if err != nil {
 		return nil, err
 	}
+	// Bookings a review ignored are left out; a review starts after the
+	// last transaction reconciled.
+	lastReconciled := ""
+	if r.review != nil {
+		for _, e := range existing {
+			if !e.Deleted && e.Cleared == "reconciled" {
+				lastReconciled = max(lastReconciled, e.Date)
+			}
+		}
+		if lastReconciled != "" {
+			notice.Infof("%s: bookings after %s, the last transaction reconciled", acc.Name, lastReconciled)
+		}
+	}
+	{
+		kept := all[:0:0]
+		for _, tx := range all {
+			imp, _ := tx.ImportID.Get()
+			switch {
+			case slices.Contains(links[ignoredLink], imp):
+			case *tx.Date <= lastReconciled:
+				// left out for good: later syncs do not enter it either
+				links[ignoredLink] = append(links[ignoredLink], imp)
+			default:
+				kept = append(kept, tx)
+			}
+		}
+		all = kept
+	}
 	// The bank name of a booking a transaction without import id holds
 	// counts as its import's, for learning aliases.
 	for i, e := range existing {
@@ -344,7 +375,20 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			existing = append(existing, got.Transaction)
 		}
 	}
-	pairs := pairImports(all, existing, o.MatchDays, r.prefix, links)
+	// Transactions up to the last one reconciled hold the bookings left out
+	// before: none of them takes a later booking.
+	pairWith := existing
+	if lastReconciled != "" {
+		pairWith = append([]ynab.TransactionDetail(nil), existing...)
+		for i := range pairWith {
+			// One that holds a booking by its import id or the links holds
+			// it still.
+			if pairWith[i].Date <= lastReconciled && pairWith[i].ImportID == nil && len(links[pairWith[i].ID]) == 0 {
+				pairWith[i].Deleted = true
+			}
+		}
+	}
+	pairs := pairImports(all, pairWith, o.MatchDays, r.prefix, links)
 	// links as this run leaves them: but for those listed and no longer
 	// cleared without import, and with the pairs made now. One not listed
 	// may be older than the transactions asked for.
@@ -497,6 +541,23 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		}
 	}
+	{
+		labels := make([]string, len(adjustments))
+		for k, adj := range adjustments {
+			labels[k] = fmt.Sprintf("%s  →  %s", bookingLabel(fresh[adj.Booking], bankName[importID(fresh[adj.Booking])]), txLabel(adj.Tx))
+		}
+		ok, err := r.checklist("Book these transactions with the bookings?", labels)
+		if err != nil {
+			return nil, err
+		}
+		var kept []adjustment
+		for k, adj := range adjustments {
+			if ok[k] {
+				kept = append(kept, adj)
+			}
+		}
+		adjustments = kept
+	}
 	adjusted := map[int]adjustment{}
 	for _, adj := range adjustments {
 		adjusted[adj.Booking] = adj
@@ -505,11 +566,93 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		return nil, err
 	}
 	due := r.pairScheduled(acc, fresh, names, adjusted, fa.Kind == "card")
+	// ignored are the bookings a review said never to enter.
+	ignored := map[int]bool{}
+	if r.review != nil {
+		var idx []int
+		for i := range due {
+			idx = append(idx, i)
+		}
+		sort.Ints(idx)
+		var labels []string
+		for _, i := range idx {
+			d := due[i]
+			labels = append(labels, fmt.Sprintf("%s  →  scheduled %s  %s (%s)", bookingLabel(fresh[i], bankName[importID(fresh[i])]),
+				str(d.s.PayeeName), money(d.s.Amount), d.date))
+		}
+		ok, err := r.checklist("Enter these bookings from their schedule?", labels)
+		if err != nil {
+			return nil, err
+		}
+		for k, i := range idx {
+			if !ok[k] {
+				delete(due, i)
+			}
+		}
+		// The rest: entered, taken by a transaction picked, or ignored.
+		taken := map[string]bool{}
+		for _, adj := range adjustments {
+			taken[adj.Tx.ID] = true
+		}
+		for i, tx := range fresh {
+			if _, ok := adjusted[i]; ok || due[i] != nil {
+				continue
+			}
+			var cands []ynab.TransactionDetail
+			for _, e := range existing {
+				if !e.Deleted && !taken[e.ID] && !paired[e.ID] && len(keep[e.ID]) == 0 && e.ImportID == nil && e.Cleared != "reconciled" &&
+					(len(e.Subtransactions) == 0 || e.Amount == *tx.Amount) &&
+					(e.Amount < 0) == (*tx.Amount < 0) && dayGap(e.Date, *tx.Date) <= 31 {
+					cands = append(cands, e)
+				}
+			}
+			// A transfer the other account booked takes a booking of its
+			// amount only, and keeps its date.
+			fixedTx := map[string]bool{}
+			usable := cands[:0]
+			for _, e := range cands {
+				booked, err := r.transferBooked(e)
+				if err != nil {
+					return nil, err
+				}
+				if booked && e.Amount != *tx.Amount {
+					continue
+				}
+				fixedTx[e.ID] = booked
+				usable = append(usable, e)
+			}
+			cands = usable
+			sort.SliceStable(cands, func(x, y int) bool {
+				return abs(cands[x].Amount-*tx.Amount) < abs(cands[y].Amount-*tx.Amount)
+			})
+			cands = cands[:min(len(cands), 8)]
+			choice, err := r.reviewNew(bookingLabel(tx, bankName[importID(tx)]), cands)
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case choice == -2:
+				ignored[i] = true
+				keep[ignoredLink] = append(keep[ignoredLink], importID(tx))
+			case choice >= 0:
+				e := cands[choice]
+				adj := adjustment{Booking: i, Tx: e, Amount: *tx.Amount, Date: *tx.Date, Exact: e.Amount == *tx.Amount}
+				if fixedTx[e.ID] {
+					adj.Date = e.Date
+				}
+				adjustments = append(adjustments, adj)
+				adjusted[i], taken[e.ID] = adj, true
+			}
+		}
+	}
 
 	// What the bookings spend uses up estimates: those new or due from a
 	// schedule, and those that book a reservation, which spent nothing yet.
 	var spends []keyedSpend
 	for i, tx := range fresh {
+		if ignored[i] {
+			continue
+		}
 		imp, _ := tx.ImportID.Get()
 		memo, _ := tx.Memo.Get()
 		sp := spend{Date: *tx.Date, Amount: *tx.Amount, Payees: names[i], Memo: memo}
@@ -570,6 +713,9 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		}
 		changes = m.useEstimates(plainSpends(spends), unbooked, p)
+		if changes, err = r.reviewEstimates(changes); err != nil {
+			return nil, err
+		}
 	}
 	// What the bookings do to the estimates is kept until it is done, so
 	// that a run stopped in between is finished by the next one.
@@ -590,7 +736,16 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		if !keepPending {
 			return nil
 		}
-		return r.savePending(acc, pending{Spends: spends, Before: before, Adjusted: adjustedTx, Estimates: standing}, p)
+		pd := pending{Spends: spends, Before: before, Adjusted: adjustedTx, Estimates: standing}
+		if r.review != nil {
+			// Only the changes the review approved, the next run too.
+			pd.Reviewed = true
+			pd.Approved = map[string]int64{}
+			for _, ch := range changes {
+				pd.Approved[ch.Tx.ID] = ch.Amount
+			}
+		}
+		return r.savePending(acc, pd, p)
 	}
 	if err := savePending(); err != nil {
 		return nil, err
@@ -668,7 +823,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	var create []ynab.SaveTransaction
 	var createIdx []int
 	for i, tx := range fresh {
-		if _, ok := adjusted[i]; ok {
+		if _, ok := adjusted[i]; ok || ignored[i] {
 			continue
 		}
 		tx.ImportID = ynab.Nullable[string]{}
@@ -744,6 +899,9 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		notice.Infof("%s: %d entered, %d of them from their schedules", acc.Name, len(create), len(due))
 		if recount && o.Estimates.Enabled {
 			changes = m.useEstimates(plainSpends(spends), unbooked, p)
+			if changes, err = r.reviewEstimates(changes); err != nil {
+				return nil, err
+			}
 			if err := savePending(); err != nil {
 				return nil, err
 			}
@@ -900,6 +1058,15 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 		}
 		pay, ok := findPayment(acc.ID, end, r.o.Cards.PaymentDays, txs, r.sched, taken)
 		if !ok {
+			if r.o.Cards.CreatePayments && owed > 0 {
+				s, err := r.createPayment(acc, end, owed, txs, what, taken)
+				if err != nil {
+					return err
+				}
+				if s != nil {
+					taken[s.ID] = true
+				}
+			}
 			continue
 		}
 		if pay.Tx != nil {
@@ -916,6 +1083,12 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 		}
 		if owed <= 0 {
 			// Nothing owed: the planned payment goes.
+			if ok, err := r.approve(fmt.Sprintf("%s: drop the planned payment of the statement of %s, nothing owed", acc.Name, end)); err != nil || !ok {
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			if err := r.dropPayment(acc, pay, what+" "+end+", nothing owed"); err != nil {
 				return err
 			}
@@ -931,6 +1104,13 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 		switch {
 		case pay.Tx != nil:
 			if pay.Tx.Amount == owed {
+				continue
+			}
+			if ok, err := r.approve(fmt.Sprintf("%s: payment of the statement of %s %s → %s", acc.Name, end,
+				money(pay.Tx.Amount), money(owed))); err != nil || !ok {
+				if err != nil {
+					return err
+				}
 				continue
 			}
 			body := ynab.PatchTransactionsWrapper{Transactions: []ynab.SaveTransaction{
@@ -954,6 +1134,13 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 				date = d // a scheduled transaction lies ahead
 			}
 			if s.Amount == want && date == s.DateNext {
+				continue
+			}
+			if ok, err := r.approve(fmt.Sprintf("%s: scheduled payment of the statement of %s %s on %s → %s on %s", acc.Name, end,
+				money(s.Amount), s.DateNext, money(want), date)); err != nil || !ok {
+				if err != nil {
+					return err
+				}
 				continue
 			}
 			body := ynab.ScheduledTransactionWrapper{ScheduledTransaction: ynab.SaveScheduledTransaction{
@@ -1206,4 +1393,141 @@ func (m matchRules) lastCategory(names []string, existing []ynab.TransactionDeta
 		}
 	}
 	return cat
+}
+
+// createPayment plans the payment of the statement that ends on end, of
+// owed, as a transfer scheduled once from the paying account: on the day
+// the bank takes it, else at the end of cards.payment_days. None where that
+// day is not ahead, or no account pays the card.
+func (r *syncRun) createPayment(acc ynab.Account, end string, owed int64, txs []ynab.TransactionDetail,
+	what string, taken map[string]bool) (*ynab.ScheduledTransactionDetail, error) {
+	// A payment booked already, or entered or scheduled in any way, pays it.
+	last := addDays(end, r.o.Cards.PaymentDays)
+	for _, t := range txs {
+		if !t.Deleted && !taken[t.ID] && t.TransferAccountID != nil && t.Amount > 0 && t.Date > end && t.Date <= last {
+			return nil, nil
+		}
+	}
+	for _, sc := range r.sched {
+		if taken[sc.ID] {
+			continue // pays another statement
+		}
+		into := sc.AccountID == acc.ID && sc.TransferAccountID != nil && sc.Amount > 0
+		from := sc.TransferAccountID != nil && *sc.TransferAccountID == acc.ID && sc.Amount < 0
+		for _, sub := range sc.Subtransactions {
+			// a part of a split that pays the card
+			from = from || !sub.Deleted && sub.TransferAccountID != nil && *sub.TransferAccountID == acc.ID && sub.Amount < 0
+		}
+		if sc.Deleted || !into && !from {
+			continue
+		}
+		for _, d := range occurrences(sc, last) {
+			if d > end {
+				return nil, nil
+			}
+		}
+	}
+	date := r.paymentDate(end)
+	if date == "" {
+		date = addDays(end, r.o.Cards.PaymentDays)
+	}
+	if date <= max(r.f.Until, now().Format(time.DateOnly)) {
+		notice.Warnf("%s: no payment planned for the statement of %s", acc.Name, end)
+		return nil, nil
+	}
+	payer, err := r.payingAccount(acc, txs)
+	if err != nil || payer == nil {
+		return nil, err
+	}
+	if ok, err := r.approve(fmt.Sprintf("%s: plan the payment of the statement of %s, %s from %s on %s", acc.Name, end,
+		money(owed), payer.Name, date)); err != nil || !ok {
+		return nil, err
+	}
+	if acc.TransferPayeeID == nil {
+		return nil, nil
+	}
+	d, _ := time.Parse(time.DateOnly, end)
+	memo := "Abrechnung " + d.Format("02.01.")
+	body := ynab.ScheduledTransactionWrapper{ScheduledTransaction: ynab.SaveScheduledTransaction{
+		AccountID: payer.ID,
+		Date:      date,
+		Amount:    new(-owed),
+		PayeeID:   ynab.Value(*acc.TransferPayeeID),
+		Memo:      ynab.Value(memo),
+		Frequency: new("never"),
+	}}
+	var got ynab.ScheduledTransactionDetail
+	ok, err := r.write(func() error {
+		var err error
+		got, err = r.c.CreateScheduledTransaction(r.a.ctx, r.plan, body)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		got = ynab.ScheduledTransactionDetail{ID: "new-payment:" + end}
+	}
+	got.AccountID, got.AccountName, got.DateNext, got.Frequency = payer.ID, payer.Name, date, "never"
+	got.Amount, got.TransferAccountID, got.Memo = -owed, new(acc.ID), new(memo)
+	r.sched = append(r.sched, got)
+	r.note(payer.Name, date, "Transfer : "+acc.Name, what+" "+end+" (scheduled, new)", 0, -owed)
+	return &r.sched[len(r.sched)-1], nil
+}
+
+// payingAccount is the account that pays card acc: cards.payment_account,
+// else the one of its latest payment. None, with a warning, where neither
+// tells.
+func (r *syncRun) payingAccount(acc ynab.Account, txs []ynab.TransactionDetail) (*ynab.Account, error) {
+	accounts, err := r.a.accounts()
+	if err != nil {
+		return nil, err
+	}
+	want, date := r.o.Cards.PaymentAccount, ""
+	byID := map[string]ynab.Account{}
+	for _, a := range accounts {
+		byID[a.ID] = a
+	}
+	if want == "" {
+		// The payments listed, else all of the card.
+		// A payment booked: cleared, or imported.
+		paid := func(t ynab.TransactionDetail) bool {
+			return !t.Deleted && t.TransferAccountID != nil && t.Amount > 0 && (t.Cleared != "uncleared" || t.ImportID != nil)
+		}
+		found := false
+		for _, t := range txs {
+			found = found || paid(t)
+		}
+		if !found {
+			res, err := r.c.GetTransactionsByAccount(r.a.ctx, r.plan, acc.ID, ynab.TransactionFilter{})
+			if err != nil {
+				return nil, err
+			}
+			txs = res.Transactions
+		}
+		for _, t := range txs {
+			if paid(t) && t.Date >= date {
+				if a, ok := byID[*t.TransferAccountID]; ok && !a.Closed && !a.Deleted {
+					want, date = a.Name, t.Date
+				}
+			}
+		}
+	}
+	for _, a := range accounts {
+		if want != "" && strings.EqualFold(a.Name, want) && !a.Closed && !a.Deleted && a.ID != acc.ID {
+			return &a, nil
+		}
+	}
+	if want == "" {
+		notice.Warnf("%s: no account pays the card yet: set cards.payment_account to plan its payments", acc.Name)
+	} else {
+		notice.Warnf("%s: cards.payment_account %q is no open account", acc.Name, want)
+	}
+	return nil, nil
+}
+
+// importID is the import id of a booking.
+func importID(tx ynab.SaveTransaction) string {
+	id, _ := tx.ImportID.Get()
+	return id
 }

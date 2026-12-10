@@ -90,6 +90,23 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 		}
 		create = append(create, tx)
 	}
+	{
+		labels := make([]string, len(create))
+		for i, tx := range create {
+			labels[i] = bookingLabel(tx, r.payeeName(tx))
+		}
+		ok, err := r.checklist("Enter these reservations of the bank, uncleared?", labels)
+		if err != nil {
+			return res, err
+		}
+		kept := create[:0]
+		for i, tx := range create {
+			if ok[i] {
+				kept = append(kept, tx)
+			}
+		}
+		create = kept
+	}
 	if len(create) > 0 {
 		var created ynab.SaveTransactionsResult
 		ok, err := r.write(func() error {
@@ -115,6 +132,11 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 	for _, e := range existing {
 		if !complete || !isReserved(e, memo) || used[e.ID] || taken(e.ID) || e.Date < max(r.f.Since, r.from) ||
 			(r.f.Until != "" && e.Date > r.f.Until) {
+			continue
+		}
+		if ok, err := r.approve("Delete the reservation the bank dropped: " + txLabel(e)); err != nil {
+			return res, err
+		} else if !ok {
 			continue
 		}
 		if _, err := r.write(func() error { _, err := r.c.DeleteTransaction(r.a.ctx, r.plan, e.ID); return err }); err != nil {
