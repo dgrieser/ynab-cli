@@ -24,7 +24,7 @@ func (r *syncRun) approve(what string) (bool, error) {
 	if r.review == nil {
 		return true, nil
 	}
-	return r.review.q.Confirm(what+"?", true)
+	return r.review.q.Confirm(what+styled("", pText("?")), true)
 }
 
 // checklist asks which of the changes labels names to make, all ticked at
@@ -42,23 +42,29 @@ func (r *syncRun) checklist(title string, labels []string) ([]bool, error) {
 
 // bookingLabel names a booking in a review.
 func bookingLabel(tx ynab.SaveTransaction, payee string) string {
-	return fmt.Sprintf("%s  %s  %s", *tx.Date, payee, money(*tx.Amount))
+	return styled("  ", pDate(*tx.Date), pPayee(payee), pAmount(*tx.Amount))
 }
 
 // txLabel names a transaction in a review.
 func txLabel(e ynab.TransactionDetail) string {
-	return fmt.Sprintf("%s  %s  %s  (%s)", e.Date, str(e.PayeeName), money(e.Amount), e.Cleared)
+	return styled("  ", pDate(e.Date), pPayee(str(e.PayeeName)), pAmount(e.Amount), pState("("+e.Cleared+")"))
 }
 
 // reviewNew asks what to do with a booking sync would enter as new: enter
 // it (-1), ignore it for good (-2), or let one of candidates take it (its
 // index).
-func (r *syncRun) reviewNew(label string, candidates []ynab.TransactionDetail) (int, error) {
+func (r *syncRun) reviewNew(label string, amount int64, candidates []ynab.TransactionDetail) (int, error) {
 	options := []string{"add: enter it as new", "ignore: never enter it"}
-	for _, c := range candidates {
+	// One of the same amount most likely is the booking entered already,
+	// as from a schedule.
+	initial := 0
+	for i, c := range candidates {
 		options = append(options, "link: "+txLabel(c))
+		if initial == 0 && c.Amount == amount {
+			initial = i + 2
+		}
 	}
-	i, err := r.review.q.Choose("New booking "+label, options, 0)
+	i, err := r.review.q.Choose(styled("", pText("New booking  "))+label, options, initial)
 	if err != nil {
 		return 0, err
 	}
@@ -84,8 +90,8 @@ func (r *syncRun) reviewEstimates(changes []estimateChange) ([]estimateChange, e
 	var ask []int
 	for i, ch := range changes {
 		if _, ok := r.review.asked[estimateKey(ch)]; !ok {
-			labels = append(labels, fmt.Sprintf("%s  %s  %s → %s  (%s)", ch.Tx.Date, str(ch.Tx.PayeeName),
-				money(ch.Tx.Amount), money(ch.Amount), ch.Reason))
+			labels = append(labels, styled("  ", pDate(ch.Tx.Date), pPayee(str(ch.Tx.PayeeName)),
+				pAmount(ch.Tx.Amount), pText("→"), pAmount(ch.Amount), pMemo("("+ch.Reason+")")))
 			ask = append(ask, i)
 		}
 	}

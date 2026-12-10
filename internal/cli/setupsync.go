@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mittwald/cli-kit/pick"
 
@@ -638,6 +639,7 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 		return cfg.check()
 	}
 	cfg.Mode = modeRules
+	s.hint("Space switches; a booked planned transaction takes, e.g., -52.30 booked on 05.12. for -50.00 planned on 03.12.")
 	on, err := s.q.Switches("What should sync do?", []string{
 		"Approve bookings right away (else they wait for review)",
 		"Planned transactions take the amount and date the bank booked",
@@ -648,17 +650,21 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 		return err
 	}
 	cfg.Approved, cfg.Planned.Adjust, cfg.Reservations.Enabled, cfg.Estimates.Enabled = on[0], on[1], on[2], on[3]
+	s.hint("Example: 7 lets Netflix planned on 03.12. take the Netflix booking of 09.12.")
 	if cfg.MatchDays, err = s.askInt("Days a booking and the planned transaction it stands for may be apart", cfg.MatchDays, 0); err != nil {
 		return err
 	}
+	s.hint("Example: 10 lets an open -49.99 to Amazon on 01.12. take a booking of -49.99 to AMZN Mktp on 10.12.")
 	if cfg.Planned.ExactDays, err = s.askInt("Days a booking and an open transaction of its amount, any payee, may be apart", cfg.Planned.ExactDays, 0); err != nil {
 		return err
 	}
 	if cfg.Planned.Adjust {
+		s.hint("Example: 30 lets a planned -100.00 to Stadtwerke take a Stadtwerke booking from -70.00 to -130.00.")
 		if cfg.Planned.Tolerance, err = s.askInt("Percent the booked amount may differ from the planned one", cfg.Planned.Tolerance, 0); err != nil {
 			return err
 		}
 	}
+	s.hint(`Example: a planned -60.00 "Fuel" with the memo "match: Aral|Shell" takes the bookings of Aral or Shell.`)
 	key, err := s.q.Ask(`Memo key that picks out bookings, as in "match: Aral|Shell" ("-" for none)`, orDash(cfg.Memo.Key))
 	if err != nil {
 		return err
@@ -667,6 +673,7 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 		cfg.Memo.Key = ""
 	}
 	if cfg.Memo.Key != "" {
+		s.hint(`Example: 50 lets that -60.00 "match: Aral|Shell" take bookings from -30.00 to -90.00.`)
 		if cfg.Memo.Tolerance, err = s.askInt("Percent the amount may differ for a booking the memo key picks out", cfg.Memo.Tolerance, 0); err != nil {
 			return err
 		}
@@ -679,6 +686,8 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 				initial = i
 			}
 		}
+		s.hint("Example: -400.00 Groceries for December, flagged or with \"Schätzung\" in its memo:")
+		s.hint("each Groceries booking in December lowers it, and the booking takes its place.")
 		i, err := s.q.Choose("Which flag marks an estimate?", colors, initial)
 		if err != nil {
 			return err
@@ -711,7 +720,7 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 			continue
 		}
 		s.say("")
-		s.say("Card %s", pick.Name(s.w, acc.name))
+		s.say("%s %s", badge(s.w, "card"), paint(s.w, styled("", pAccount(acc.name)), ""))
 		eff, err := cfg.forAccount(acc.name)
 		if err != nil {
 			return err
@@ -750,15 +759,18 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 // cardMatching asks when the statements of a card close and are paid.
 func (s *setup) cardMatching(cfg *syncSettings) error {
 	var err error
+	s.hint("Example: 10 bills purchases up to 10.12. on the statement of 10.12., later ones on that of 10.01.")
 	if cfg.Cards.StatementDay, err = s.askInt("Day of the month the statements close (where the bank does not say)", cfg.Cards.StatementDay, 1); err != nil {
 		return err
 	}
+	s.hint("Example: 25 takes a transfer into the card up to 04.01. as the payment of the statement of 10.12.")
 	if cfg.Cards.PaymentDays, err = s.askInt("Days after a statement its payment is planned at most", cfg.Cards.PaymentDays, 1); err != nil {
 		return err
 	}
-	if cfg.Cards.PaymentOffsetDays, err = s.askInt("Days after a statement the bank takes its payment (0: keep the planned date)", cfg.Cards.PaymentOffsetDays, 0); err != nil {
+	if err := s.askPaymentDate(cfg); err != nil {
 		return err
 	}
+	s.hint("Example: on 11.12. no payment is planned for the statement of 10.01.: sync schedules one, and makes it grow with the bookings.")
 	if cfg.Cards.CreatePayments, err = s.q.Confirm("Plan the payment of a statement where none is planned?", cfg.Cards.CreatePayments); err != nil {
 		return err
 	}
@@ -787,12 +799,97 @@ func (s *setup) cardMatching(cfg *syncSettings) error {
 			cfg.Cards.PaymentAccount = options[i]
 		}
 	}
+	if err := s.askEstimateMinimum(cfg); err != nil {
+		return err
+	}
 	return cfg.check()
+}
+
+// askPaymentDate asks when the bank takes the payment of a statement: so
+// many days after it, or on a day of the month. Tab switches between the
+// two.
+func (s *setup) askPaymentDate(cfg *syncSettings) error {
+	c := &cfg.Cards
+	stmt := monthDay(now().Year(), now().Month(), c.StatementDay)
+	example := func(offset, day int) string {
+		d, ok := dueDate(stmt.Format(time.DateOnly), offset, day)
+		if !ok {
+			return "the planned date stays"
+		}
+		return fmt.Sprintf("statement %s, payment %s", stmt.Format("02.01."), d.Format("02.01."))
+	}
+	var days, dayOfMonth optionView
+	days.name, dayOfMonth.name = "days after the statement", "day of the month"
+	for n := 0; n <= c.PaymentDays; n++ {
+		days.options = append(days.options, fmt.Sprintf("%d: %s", n, example(n, 0)))
+	}
+	// the days within payment_days of the statement, in any month
+	var monthDays []int
+	view, initial := 0, min(c.PaymentOffsetDays, c.PaymentDays)
+	for k := 1; k <= 31; k++ {
+		d := (c.StatementDay+k-1)%31 + 1
+		if paymentGap(c.StatementDay, d) > c.PaymentDays {
+			continue
+		}
+		if d == c.PaymentDay {
+			view, initial = 1, len(monthDays)
+		}
+		monthDays = append(monthDays, d)
+		dayOfMonth.options = append(dayOfMonth.options, fmt.Sprintf("%d.: %s", d, example(0, d)))
+	}
+	views := []optionView{days}
+	if len(monthDays) > 0 {
+		views = append(views, dayOfMonth)
+		s.hint("Tab switches between days after the statement and a day of the month; the payment moves to the next working day.")
+	}
+	v, i, err := s.q.ChooseView("When does the bank take the payment of a statement?", views, view, initial)
+	if err != nil {
+		return err
+	}
+	c.PaymentOffsetDays, c.PaymentDay = 0, 0
+	if v == 0 {
+		c.PaymentOffsetDays = i
+	} else {
+		c.PaymentDay = monthDays[i]
+	}
+	return nil
+}
+
+// askEstimateMinimum asks the least the payment of a statement still
+// running is planned at.
+func (s *setup) askEstimateMinimum(cfg *syncSettings) error {
+	c := &cfg.Cards
+	options := []string{
+		"none: what is booked so far",
+		"average: of what the card was used for in the last statements",
+		"median: the same, but a single big month weighs less",
+	}
+	initial := 0
+	switch c.EstimateMinimum {
+	case estimateAverage:
+		initial = 1
+	case estimateMedian:
+		initial = 2
+	}
+	s.hint("Example: on 12.12. the card holds 130.00 for the statement of 10.01.; the last statements were 1200.00, 1400.00, 1350.00:")
+	s.hint("with average, its payment is planned at 1316.67, until the bookings make it more.")
+	i, err := s.q.Choose("Least the payment of a statement still running is planned at", options, initial)
+	if err != nil {
+		return err
+	}
+	c.EstimateMinimum = []string{"", estimateAverage, estimateMedian}[i]
+	if c.EstimateMinimum != "" {
+		if c.EstimateMonths, err = s.askInt("How many statements to look back on", c.EstimateMonths, 1); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // matchingKeys are the settings setup asks for each card.
 var matchingKeys = []string{"cards.statement_day", "cards.payment_days", "cards.payment_offset_days",
-	"cards.create_payments", "cards.payment_account"}
+	"cards.payment_day", "cards.create_payments", "cards.payment_account", "cards.estimate_minimum",
+	"cards.estimate_months"}
 
 // accountSection is the section of an account under accounts with the
 // settings eff of it: old, but for the settings asked, which it holds where

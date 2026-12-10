@@ -239,9 +239,13 @@ account books them.
   `cards.statement_day` (10). With `cards.create_payments`, sync plans a payment where none is
   planned: a transfer scheduled once from `cards.payment_account` (else the
   account that paid the card last), on the day the bank takes it
-  (`cards.payment_offset_days` after the statement, else at the end of
+  (`cards.payment_offset_days` after the statement, or the first
+  `cards.payment_day` of the month after it, else at the end of
   `cards.payment_days`), for what the card owes. It then grows with the
-  bookings like any planned payment.
+  bookings like any planned payment. With `cards.estimate_minimum`
+  (`average` or `median`), the payment of a statement still running is
+  planned at no less than the card was used for in the last
+  `cards.estimate_months` (6) statements, transfers left out.
 
 `--dry-run` lists every change without making it. `--review` (mode rules)
 starts after the last transaction you reconciled and asks before each change:
@@ -302,6 +306,9 @@ cards:
   settle_payments: true # set the planned payments to what the card owes
   unbilled_to_next: true
   payment_offset_days: 0 # move scheduled payments to this many days after the statement; 0 leaves them
+  payment_day: 0        # or to this day of the month after the statement; 0 leaves them
+  estimate_minimum: ""  # average or median: plan a running statement at no less than the last ones
+  estimate_months: 6    # how many statements estimate_minimum looks back on
   create_payments: false # plan the payment of a statement where none is planned
   payment_account: ""   # the account that pays the card; "" for the one that paid it last
 reservations:

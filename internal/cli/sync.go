@@ -136,11 +136,17 @@ bank booked:
                          amount due once it is over. Statements close on the
                          days the bank names, or on cards.statement_day.
                          With cards.payment_offset_days, a scheduled payment
-                         moves to that many days after the statement, or the
-                         working day after. With cards.create_payments, a
-                         statement without a planned payment gets one:
-                         scheduled once from cards.payment_account (else the
-                         account that paid the card last), on that day.
+                         moves to that many days after the statement, with
+                         cards.payment_day to that day of the month after
+                         it, or the working day after. With
+                         cards.create_payments, a statement without a
+                         planned payment gets one: scheduled once from
+                         cards.payment_account (else the account that paid
+                         the card last), on that day. With
+                         cards.estimate_minimum (average or median), a
+                         statement still running is planned at no less than
+                         the card was used for in the last
+                         cards.estimate_months statements.
 
 The settings come from the file sync.yaml in the configuration directory
 (~/.config/ynab-cli), or from --config or $YNAB_SYNC_CONFIG. Its section

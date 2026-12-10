@@ -134,7 +134,7 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 			(r.f.Until != "" && e.Date > r.f.Until) {
 			continue
 		}
-		if ok, err := r.approve("Delete the reservation the bank dropped: " + txLabel(e)); err != nil {
+		if ok, err := r.approve(styled("", pText("Delete the reservation the bank dropped:  ")) + txLabel(e)); err != nil {
 			return res, err
 		} else if !ok {
 			continue

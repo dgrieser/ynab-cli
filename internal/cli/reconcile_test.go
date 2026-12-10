@@ -798,8 +798,9 @@ func TestSyncRules(t *testing.T) {
 // a planned payment gets one, scheduled once from the paying account on the
 // day the bank takes it, for what the card owes.
 func TestSyncCardCreatesPayment(t *testing.T) {
+	old := now
 	now = func() time.Time { return time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC) }
-	t.Cleanup(func() { now = time.Now })
+	t.Cleanup(func() { now = old })
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "cards:\n  create_payments: true\n  payment_account: Checking\n  payment_offset_days: 6\n"))
 	path := filepath.Join(t.TempDir(), "bookings.json")

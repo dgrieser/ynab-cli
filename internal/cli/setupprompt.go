@@ -31,6 +31,15 @@ type asker interface {
 	Choose(title string, options []string, initial int) (int, error)
 	// Switches asks several yes-or-no questions at once.
 	Switches(title string, labels []string, values []bool) ([]bool, error)
+	// ChooseView is Choose for options in views, ways of giving the answer
+	// that Tab switches between. It returns the view and the option in it.
+	ChooseView(title string, views []optionView, view, initial int) (int, int, error)
+}
+
+// optionView is one way of giving an answer: its name and its options.
+type optionView struct {
+	name    string
+	options []string
 }
 
 // optionParts splits an option into its name and what it does.
@@ -53,10 +62,43 @@ func (t termAsker) wrap(err error) error {
 }
 
 // keep writes an answered prompt back on screen, as the prompt erases
-// itself: the question, and the answer in the style of a name.
+// itself: the question, and the answer in the style of a name. Styled
+// lines keep the colors of their parts.
 func (t termAsker) keep(prompt, answer string) {
-	check := theme.Active().Success.For(t.out).Paint("✓")
-	_, _ = fmt.Fprintf(t.out, "%s %s %s\n", check, pick.Prompt(t.out, strings.TrimSuffix(prompt, ":")+":", ""), pick.Name(t.out, answer))
+	th := theme.Active()
+	check := th.Success.For(t.out).Paint("✓")
+	q := paint(t.out, strings.TrimSuffix(prompt, ":")+":", th.Title)
+	a := paint(t.out, answer, theme.Join(th.Value, theme.Bold))
+	_, _ = fmt.Fprintf(t.out, "%s %s %s\n", check, q, a)
+}
+
+// optionItem is the row of an option: its name, then what it does, or the
+// parts of a styled one, each in its color.
+func optionItem(o string) pick.Item {
+	th := theme.Active()
+	name, desc := optionParts(o)
+	if !strings.ContainsRune(desc, partMark) {
+		return pick.Item{Cells: []string{plain(name), plain(desc)}, CellStyles: []theme.Style{th.Subject, th.Muted}}
+	}
+	it := pick.Item{Cells: []string{plain(name)}, CellStyles: []theme.Style{th.Subject}}
+	for _, p := range parts(desc) {
+		if p.role == rolePlain && strings.TrimSpace(p.text) == "" {
+			continue
+		}
+		it.Cells = append(it.Cells, p.text)
+		it.CellStyles = append(it.CellStyles, p.role.style(p.text))
+	}
+	return it
+}
+
+// answer is what keep shows of a chosen option: its name, and the parts
+// of a styled one.
+func answer(o string) string {
+	name, desc := optionParts(o)
+	if strings.ContainsRune(desc, partMark) {
+		return styled("", pText(name+"  ")) + desc
+	}
+	return name
 }
 
 func (t termAsker) Ask(prompt, def string) (string, error) {
@@ -81,7 +123,7 @@ func (t termAsker) Confirm(prompt string, def bool) (bool, error) {
 	if def {
 		initial = 0
 	}
-	i, err := pick.Select(t.in, t.out, pick.Options{Title: prompt, Compact: true,
+	i, err := pick.Select(t.in, t.out, pick.Options{Title: plain(prompt), Compact: true,
 		Items: []pick.Item{{Cells: []string{"yes"}}, {Cells: []string{"no"}}}, Initial: initial})
 	if err == nil {
 		t.keep(prompt, map[bool]string{true: "yes", false: "no"}[i == 0])
@@ -92,25 +134,38 @@ func (t termAsker) Confirm(prompt string, def bool) (bool, error) {
 func (t termAsker) Choose(title string, options []string, initial int) (int, error) {
 	items := make([]pick.Item, len(options))
 	for i, o := range options {
-		name, desc := optionParts(o)
-		items[i] = pick.Item{Cells: []string{name, desc}}
+		items[i] = optionItem(o)
 	}
-	th := theme.Active()
-	i, err := pick.Select(t.in, t.out, pick.Options{Title: title, Items: items, Initial: initial,
-		CellStyles: []theme.Style{th.Subject, th.Muted}})
+	i, err := pick.Select(t.in, t.out, pick.Options{Title: plain(title), Items: items, Initial: initial})
 	if err == nil {
-		name, _ := optionParts(options[i])
-		t.keep(title, name)
+		t.keep(title, answer(options[i]))
 	}
 	return i, t.wrap(err)
+}
+
+func (t termAsker) ChooseView(title string, views []optionView, view, initial int) (int, int, error) {
+	pv := make([]pick.View, len(views))
+	for v, ov := range views {
+		pv[v].Name = ov.name
+		for i, o := range ov.options {
+			it := optionItem(o)
+			it.Key = fmt.Sprint(i)
+			pv[v].Items = append(pv[v].Items, it)
+		}
+	}
+	v, i, err := pick.SelectView(t.in, t.out, pick.Options{Title: plain(title), Views: pv, View: view, Initial: initial})
+	if err == nil {
+		t.keep(title, answer(views[v].options[i])+"  ("+views[v].name+")")
+	}
+	return v, i, t.wrap(err)
 }
 
 func (t termAsker) Switches(title string, labels []string, values []bool) ([]bool, error) {
 	toggles := make([]pick.Toggle, len(labels))
 	for i, l := range labels {
-		toggles[i] = pick.Toggle{Label: l, Value: values[i]}
+		toggles[i] = pick.Toggle{Label: plain(l), Value: values[i]}
 	}
-	got, err := pick.Toggles(t.in, t.out, pick.ToggleOptions{Title: title, Toggles: toggles})
+	got, err := pick.Toggles(t.in, t.out, pick.ToggleOptions{Title: plain(title), Toggles: toggles})
 	if err != nil {
 		return values, t.wrap(err)
 	}
@@ -149,6 +204,7 @@ func (l *lineAsker) line() (string, error) {
 }
 
 func (l *lineAsker) Ask(prompt, def string) (string, error) {
+	prompt = plain(prompt)
 	if def != "" {
 		_, _ = fmt.Fprintf(l.out, "%s [%s]: ", prompt, def)
 	} else {
@@ -175,6 +231,7 @@ func (l *lineAsker) Secret(prompt string) (string, error) {
 }
 
 func (l *lineAsker) Confirm(prompt string, def bool) (bool, error) {
+	prompt = plain(prompt)
 	hint := "y/N"
 	if def {
 		hint = "Y/n"
@@ -198,9 +255,9 @@ func (l *lineAsker) Confirm(prompt string, def bool) (bool, error) {
 }
 
 func (l *lineAsker) Choose(title string, options []string, initial int) (int, error) {
-	_, _ = fmt.Fprintln(l.out, title)
+	_, _ = fmt.Fprintln(l.out, plain(title))
 	for i, o := range options {
-		_, _ = fmt.Fprintf(l.out, "  %d) %s\n", i+1, o)
+		_, _ = fmt.Fprintf(l.out, "  %d) %s\n", i+1, plain(o))
 	}
 	if initial < 0 || initial >= len(options) {
 		initial = 0
@@ -227,4 +284,25 @@ func (l *lineAsker) Switches(_ string, labels []string, values []bool) ([]bool, 
 		out[i] = v
 	}
 	return out, nil
+}
+
+// ChooseView asks for the view first, where there are several, then for
+// the option in it.
+func (l *lineAsker) ChooseView(title string, views []optionView, view, initial int) (int, int, error) {
+	if len(views) > 1 {
+		names := make([]string, len(views))
+		for i, v := range views {
+			names[i] = v.name
+		}
+		v, err := l.Choose(title, names, view)
+		if err != nil {
+			return 0, 0, err
+		}
+		if v != view {
+			initial = 0
+		}
+		view = v
+	}
+	i, err := l.Choose(title, views[view].options, initial)
+	return view, i, err
 }

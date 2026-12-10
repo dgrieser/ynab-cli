@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-yaml"
 )
@@ -124,6 +125,13 @@ type estimateSettings struct {
 	SettleDays int `yaml:"settle_days"`
 }
 
+// The least a payment of a statement still open is planned at.
+const (
+	estimateNone    = "none"
+	estimateAverage = "average"
+	estimateMedian  = "median"
+)
+
 type cardSettings struct {
 	// StatementDay is the day of the month statements close on, where the
 	// bank does not say.
@@ -141,6 +149,15 @@ type cardSettings struct {
 	// its payment: sync moves the planned payment of a statement there, or
 	// to the next working day; 0 leaves its date as it is.
 	PaymentOffsetDays int `yaml:"payment_offset_days"`
+	// PaymentDay is the day of the month the bank takes the payment of a
+	// statement, the first such day after it; 0 to go by PaymentOffsetDays.
+	PaymentDay int `yaml:"payment_day"`
+	// EstimateMinimum is the least the payment of a statement still open is
+	// planned at: "average" or "median" of what the card was used for in the
+	// last EstimateMonths statements; "" or "none" for what is booked so far.
+	EstimateMinimum string `yaml:"estimate_minimum"`
+	// EstimateMonths is how many statements EstimateMinimum looks back on.
+	EstimateMonths int `yaml:"estimate_months"`
 	// CreatePayments plans the payment of a statement where none is
 	// planned: once from PaymentAccount, on the day of the payment, for
 	// what the card owes; settling makes it grow with the bookings after.
@@ -172,7 +189,8 @@ func defaultSyncSettings() syncSettings {
 		Estimates: estimateSettings{Enabled: true, Flag: "orange",
 			MemoWords: []string{"schätzung", "schaetzung", "platzhalter", "estimate"},
 			Days:      5, ByPayee: true, ByCategory: true, DeleteWhenOver: true, SettleDays: 3},
-		Cards:        cardSettings{StatementDay: 10, PaymentDays: 25, SettlePayments: true, UnbilledToNext: true},
+		Cards: cardSettings{StatementDay: 10, PaymentDays: 25, SettlePayments: true, UnbilledToNext: true,
+			EstimateMonths: 6},
 		Reservations: reservationSettings{Enabled: true, Memo: "Vorgemerkt: "},
 	}
 }
@@ -345,6 +363,20 @@ func (s syncSettings) check() error {
 	if s.Reservations.Enabled && strings.TrimSpace(s.Reservations.Memo) == "" {
 		errs = append(errs, errors.New("reservations.memo must not be empty"))
 	}
+	if s.Cards.PaymentDay < 0 || s.Cards.PaymentDay > 31 {
+		errs = append(errs, errors.New("cards.payment_day must be a day of the month, or 0"))
+	}
+	if s.Cards.PaymentDay != 0 && s.Cards.PaymentOffsetDays != 0 {
+		errs = append(errs, errors.New("cards.payment_day and cards.payment_offset_days must not both be set"))
+	}
+	switch s.Cards.EstimateMinimum {
+	case "", estimateNone, estimateAverage, estimateMedian:
+	default:
+		errs = append(errs, fmt.Errorf("cards.estimate_minimum must be %q, %q or %q", estimateNone, estimateAverage, estimateMedian))
+	}
+	if s.Cards.EstimateMonths < 1 {
+		errs = append(errs, errors.New("cards.estimate_months must be positive"))
+	}
 	if s.Cards.PaymentOffsetDays > s.Cards.PaymentDays {
 		errs = append(errs, errors.New("cards.payment_offset_days must not be more than cards.payment_days"))
 	}
@@ -456,4 +488,17 @@ func showSettings(s syncSettings) ([]byte, error) {
 		}
 	}
 	return yaml.Marshal(out)
+}
+
+// paymentGap is the most days a payment on day of the month lies after a
+// statement on statementDay, over the months of a common and a leap year,
+// short months taking their last day for a later one.
+func paymentGap(statementDay, day int) int {
+	most := 0
+	for m := 0; m < 24; m++ {
+		end := monthDay(2027, time.January+time.Month(m), statementDay)
+		d, _ := dueDate(end.Format(time.DateOnly), 0, day)
+		most = max(most, int(d.Sub(end).Hours()/24+0.5))
+	}
+	return most
 }

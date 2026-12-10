@@ -88,8 +88,14 @@ func (s *setup) say(format string, args ...any) {
 	_, _ = fmt.Fprintf(s.w, format+"\n", args...)
 }
 
+// section starts a step: its number as a badge, then its title.
 func (s *setup) section(title string) {
-	s.say("\n%s", theme.Active().Title.For(s.w).Paint(title))
+	num, name, ok := strings.Cut(title, ". ")
+	if !ok {
+		s.say("\n%s", theme.Active().Title.For(s.w).Paint(title))
+		return
+	}
+	s.say("\n%s %s", badge(s.w, num), theme.Active().Title.For(s.w).Paint(name))
 }
 
 // hint writes a line of help, receding.
@@ -98,7 +104,7 @@ func (s *setup) hint(format string, args ...any) {
 }
 
 func (s *setup) run(ctx context.Context) error {
-	s.say("%s", theme.Active().Title.For(s.w).Paint("ynab setup"))
+	s.say("%s", badge(s.w, "ynab setup"))
 	s.hint("Each step can be skipped; Esc or Ctrl-C ends it.")
 	if err := s.stepToken(); err != nil {
 		return err

@@ -73,7 +73,12 @@ func (a *app) newTable(cols ...column) *listing {
 			aligns[i] = table.AlignRight
 		}
 		if c.amount {
-			styles[i] = table.ColumnStyle{Rules: theme.Rules{{Pattern: negative, Style: theme.Active().Error}}}
+			styles[i] = table.ColumnStyle{Rules: theme.Rules{
+				{Pattern: negative, Style: roleAmount.style("-")},
+				{Pattern: positive, Style: roleAmount.style("1")},
+			}}
+		} else {
+			styles[i] = table.ColumnStyle{Style: columnRole(c.name).style("")}
 		}
 	}
 	opts := []table.Option{
