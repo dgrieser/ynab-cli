@@ -1056,7 +1056,7 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 				}
 			}
 		}
-		what := "card payment, statement"
+		what, basis := "card payment, statement", ""
 		if !p.over(end) {
 			what = "card payment, estimate"
 		}
@@ -1071,7 +1071,8 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 			}
 			if least > owed {
 				owed = least
-				what = fmt.Sprintf("card payment, estimate (%s of %d statements)", r.o.Cards.EstimateMinimum, n)
+				what = "card payment, estimate"
+				basis = fmt.Sprintf(", %s of %d statements", r.o.Cards.EstimateMinimum, n)
 			}
 		}
 		if st := fa.Statement; st != nil && st.Balance != nil && st.BalanceDate == end && -*st.Balance != owed {
@@ -1081,7 +1082,7 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 		pay, ok := findPayment(acc.ID, end, r.o.Cards.PaymentDays, txs, r.sched, taken)
 		if !ok {
 			if r.o.Cards.CreatePayments && owed > 0 {
-				s, err := r.createPayment(acc, end, owed, txs, what, taken)
+				s, err := r.createPayment(acc, end, owed, txs, what, basis, taken)
 				if err != nil {
 					return err
 				}
@@ -1140,7 +1141,7 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 			if _, err := r.write(func() error { _, err := r.c.UpdateTransactions(a.ctx, r.plan, body); return err }); err != nil {
 				return err
 			}
-			r.note(acc.Name, pay.Tx.Date, str(pay.Tx.PayeeName), what+" "+end, pay.Tx.Amount, owed)
+			r.note(acc.Name, pay.Tx.Date, str(pay.Tx.PayeeName), what+" "+end+basis, pay.Tx.Amount, owed)
 			// The next statement's debt counts this payment.
 			balance += owed - pay.Tx.Amount
 			r.moveTransfer(*pay.Tx, pay.Tx.Amount, new(owed), "")
@@ -1185,7 +1186,7 @@ func (r *syncRun) settlePayments(acc ynab.Account, fa fetchedAccount, p periods,
 			if date != s.DateNext {
 				change += ", moved from " + s.DateNext
 			}
-			r.note(s.AccountName, date, str(s.PayeeName), change, s.Amount, want)
+			r.note(s.AccountName, date, str(s.PayeeName), change+basis, s.Amount, want)
 			s.Amount, s.DateNext = want, date
 		}
 	}
@@ -1425,7 +1426,7 @@ func (m matchRules) lastCategory(names []string, existing []ynab.TransactionDeta
 // the bank takes it, else at the end of cards.payment_days. None where that
 // day is not ahead, or no account pays the card.
 func (r *syncRun) createPayment(acc ynab.Account, end string, owed int64, txs []ynab.TransactionDetail,
-	what string, taken map[string]bool) (*ynab.ScheduledTransactionDetail, error) {
+	what, basis string, taken map[string]bool) (*ynab.ScheduledTransactionDetail, error) {
 	// A payment booked already, or entered or scheduled in any way, pays it.
 	last := addDays(end, r.o.Cards.PaymentDays)
 	for _, t := range txs {
@@ -1496,7 +1497,7 @@ func (r *syncRun) createPayment(acc ynab.Account, end string, owed int64, txs []
 	got.AccountID, got.AccountName, got.DateNext, got.Frequency = payer.ID, payer.Name, date, "never"
 	got.Amount, got.TransferAccountID, got.Memo = -owed, new(acc.ID), new(memo)
 	r.sched = append(r.sched, got)
-	r.note(payer.Name, date, "Transfer : "+acc.Name, what+" "+end+" (scheduled, new)", 0, -owed)
+	r.note(payer.Name, date, "Transfer : "+acc.Name, what+" "+end+" (scheduled, new)"+basis, 0, -owed)
 	return &r.sched[len(r.sched)-1], nil
 }
 
