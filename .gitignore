@@ -1,7 +1,8 @@
 bin/
 dist/
 .env
-.claude
+.claude/settings.local.json
+.claude/*.lock
 .codex
 *.swp
 fints/.venv/
