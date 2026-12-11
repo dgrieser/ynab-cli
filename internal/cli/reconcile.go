@@ -339,6 +339,11 @@ type spend struct {
 	Amount     int64
 	Payees     []string // the names the payee goes by
 	CategoryID string
+	// Reserved is the date of the reservation a booking books, "" for
+	// others. The reservation stood in the account already: it uses up only
+	// estimates dated before it, as one made on its day or later was made
+	// with the reservation in view.
+	Reserved string `json:",omitempty"`
 }
 
 // estimateChange lowers an estimate, or deletes it when it is used up or its
@@ -466,7 +471,7 @@ func (m matchRules) allocate(spends []spend, est []ynab.TransactionDetail, orig 
 				if rest == 0 {
 					break
 				}
-				if left[i] == 0 || e.Date > s.Date || p.end(e.Date) < s.Date {
+				if left[i] == 0 || e.Date > s.Date || p.end(e.Date) < s.Date || s.Reserved != "" && e.Date >= s.Reserved {
 					continue
 				}
 				if byPayee && !m.samePayee(e, s.Payees, strings.Join(s.Payees, " ")+" "+s.Memo) {

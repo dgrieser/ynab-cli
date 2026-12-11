@@ -665,6 +665,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		sp := spend{Date: *tx.Date, Amount: *tx.Amount, Payees: names[i], Memo: memo}
 		switch adj, ok := adjusted[i]; {
 		case ok && isReserved(adj.Tx, m.ReservedMemo):
+			sp.Reserved = adj.Tx.Date
 			parts := splitParts(adj.Tx)
 			if len(parts) == 0 {
 				parts = []spendPart{{Amount: *tx.Amount, CategoryID: str(adj.Tx.CategoryID)}}

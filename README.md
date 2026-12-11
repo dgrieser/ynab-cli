@@ -225,7 +225,9 @@ account books them.
   `estimates.memo_words` ("Schätzung", "Platzhalter", ...) in its memo, stands
   for spending still to come. On a card that is until the next statement;
   elsewhere it is for `estimates.days`. New bookings of its payee, or else of
-  its category, use it up. What is left is deleted once the period is over,
+  its category, use it up. The booking of a reservation uses up only the
+  estimates dated before the reservation: one entered on its day or later
+  counted it already. What is left is deleted once the period is over,
   which on a card means once the bank has made the statement. A transfer
   marked this way is a planned card payment, and it takes the amount of a
   booking within `planned.payment_tolerance` (50 %) of it.

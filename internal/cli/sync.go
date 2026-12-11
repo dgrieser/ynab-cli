@@ -124,8 +124,9 @@ bank booked:
                          estimates.memo_words in its memo, stands for
                          spending still to come until the next card statement
                          (elsewhere for estimates.days). New bookings of its
-                         payee, or else its category, use it up; what is left
-                         is deleted once the period is over. A transfer
+                         payee, or else its category, use it up (a booked
+                         reservation only those dated before it); what is
+                         left is deleted once the period is over. A transfer
                          marked so is a planned payment: it takes the amount
                          of a booking within planned.payment_tolerance.
   Card payments          The payment of a card statement, planned as a

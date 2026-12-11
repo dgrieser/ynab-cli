@@ -82,7 +82,9 @@ Bookings go in without import id; YNAB's own matching is not used.
 7. **Estimates**: open outflow (not a transfer) with one of
    `estimates.memo_words` in the memo, or flagged `estimates.flag`
    ("" = flags do not count). Only bookings entered new, entered from a schedule, or booking
-   a reservation use estimates up (of the payee, else of the category);
+   a reservation use estimates up (of the payee, else of the category;
+   a booked reservation only estimates dated before the reservation, so an
+   estimate entered on the day of a reservation or later is not lowered by it);
    a booking that books an ordinary planned transaction does not. An
    estimate can also be booked directly by an exact-amount booking. Period:
    on a card until the statement that holds the estimate's date; elsewhere

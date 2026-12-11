@@ -176,6 +176,24 @@ func TestUseEstimates(t *testing.T) {
 	if got["old"].Reason != "period over" {
 		t.Errorf("old: %s", got["old"].Reason)
 	}
+	// A booking of a reservation uses up only the estimates dated before the
+	// reservation: one made on its day or later counted it already.
+	late := []ynab.TransactionDetail{
+		cat(planned("before", "2026-12-02", "Lidl", -50000, "orange", ""), "food"),
+		cat(planned("after", "2026-12-03", "Lidl", -50000, "orange", ""), "food"),
+	}
+	booked := []spend{{Date: "2026-12-05", Amount: -20000, Payees: []string{"Kaufland"}, CategoryID: "food", Reserved: "2026-12-03"}}
+	got = map[string]estimateChange{}
+	for _, ch := range testRules.useEstimates(booked, late, p) {
+		got[ch.Tx.ID] = ch
+	}
+	if len(got) != 1 || got["before"].Amount != -30000 {
+		t.Errorf("reservation booked: %+v", got)
+	}
+	booked[0].Reserved = "2026-12-02" // the reservation came first: neither estimate is used
+	if got := testRules.useEstimates(booked, late, p); len(got) != 0 {
+		t.Errorf("reservation booked before the estimates: %+v", got)
+	}
 	// Once the bank has made the statement, what is left goes.
 	p.lastStatement = "2026-12-10"
 	for _, ch := range testRules.useEstimates(nil, existing[:1], p) {
