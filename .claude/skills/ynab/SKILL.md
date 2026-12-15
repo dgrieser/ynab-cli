@@ -100,6 +100,8 @@ Do not write what you find into the skill files.
 ```shell
 .claude/skills/ynab/scripts/forecast.py --account ACCOUNT --days 45
 .claude/skills/ynab/scripts/forecast.py --account ACCOUNT --until YYYY-MM-DD --json
+.claude/skills/ynab/scripts/forecast.py --account ACCOUNT --until YYYY-MM-DD \
+    --spend "CATEGORY=CARD" --spend "OTHER CATEGORY"
 ```
 
 Expands every schedule that touches the account (its own, transfers into
@@ -108,10 +110,20 @@ the lowest end-of-day balance and a debits-first lower bound. Overdue
 occurrences count as of today. Plan and token come from
 `scripts/ynabsetup.py`, as for `context.sh`.
 
-It is a projection of the schedule only: unscheduled spending is missing,
-and card payments exist only as far as they are scheduled (a sync with
-`cards.create_payments` plans only the last and the running statement).
-Say up to which date card payments are covered. Report: lowest balance and
+Without `--spend` it is a projection of the schedule only: unscheduled
+spending is missing, and card payments exist only as far as they are
+scheduled (a sync with `cards.create_payments` plans only the last and the
+running statement). Say up to which date card payments are covered.
+
+`--spend CATEGORY[=ACCOUNT]` adds the plan's day-to-day spending of a
+category, spread evenly: its Available this month, then what is assigned
+in later months. Spent from the forecast account, it is a daily outflow;
+spent by a card, it raises the scheduled card payment of the statement it
+falls into (statement date from the payment's "Abrechnung DD.MM." memo)
+to what the card owes for that statement plus that spending. Find which
+categories are spent by which card from the last months' transactions.
+Use this to answer "where will the account land" instead of writing
+placeholder transactions into the plan. Report: lowest balance and
 date, the big items, the next income, and whether and how long the
 account goes below 0.
 
@@ -154,8 +166,9 @@ $Y scheduled create --account ACCOUNT --payee "EXACT PAYEE" --category CATEGORY 
   the user the exact values to set in the YNAB app.
 - Payments into a credit card account that sync settles (see
   `references/sync.md`, card payments): sync resizes, moves or deletes them
-  each run. Leave them unless asked; influence them with card estimates or
-  the sync config.
+  each run. Leave them unless asked; influence them with the sync config.
+  For the expected size of a statement still running, use
+  `forecast.py --spend`, not placeholder transactions.
 
 ### Add a series of installments
 
@@ -189,10 +202,14 @@ $Y tx create --account ACCOUNT --payee "EXACT PAYEE" --category CATEGORY --outfl
   Anything later is `scheduled create`.
 - On synced accounts leave it uncleared and without import id; the
   booking books it.
-- Spending still to come (e.g. the rest of the month's groceries on a card):
-  an estimate, an uncleared outflow whose memo holds one of the sync's
-  `estimates.memo_words` (or the `estimates.flag` color, if set). Sync uses
-  it up and deletes the rest when its period is over.
+- Estimates (an uncleared outflow whose memo holds one of the sync's
+  `estimates.memo_words`, or the `estimates.flag` color): only for one
+  known bill the bank has not booked yet, of a roughly known amount. Sync
+  uses it up and deletes the rest when its period is over. **Never** use
+  them for open-ended spending (the rest of the month's groceries): an
+  estimate counts as spent at once, so the category's Available no longer
+  shows what is left to spend. Forecast such spending with
+  `forecast.py --spend` instead.
 
 ### Assign money / plan a month
 
