@@ -29,6 +29,36 @@ func TestPairScheduledSuccessive(t *testing.T) {
 	}
 }
 
+// TestPairScheduledInboundPayment: on a card, a booking into it stands for
+// the payment another account scheduled into the card, of another amount
+// within planned.payment_tolerance; elsewhere, or too far off, it does not.
+func TestPairScheduledInboundPayment(t *testing.T) {
+	card := ynab.Account{ID: "card"}
+	r := &syncRun{o: defaultSyncSettings(), m: defaultSyncSettings().rules(), sched: []ynab.ScheduledTransactionDetail{{
+		ID: "pay", DateFirst: "2026-12-17", DateNext: "2026-12-17", Frequency: "never", Amount: -1421400, AccountID: "giro",
+		TransferAccountID: new("card"), PayeeName: new("Transfer : Card")}}, schedOK: true,
+		payees: []ynab.Payee{{ID: "to-giro", Name: "Transfer : Giro", TransferAccountID: new("giro")}}}
+	bookings := []ynab.SaveTransaction{booking("2026-12-16", 1490340)}
+	names := [][]string{{"LASTSCHRIFT"}}
+	due := r.pairScheduled(card, bookings, names, nil, true)
+	if due[0] == nil || !due[0].inbound || due[0].s.ID != "pay" || due[0].amount(1490340) != -1490340 {
+		t.Fatalf("card: %+v", due[0])
+	}
+	if due := r.pairScheduled(card, bookings, names, nil, false); len(due) != 0 {
+		t.Errorf("not a card: %+v", due)
+	}
+	if due := r.pairScheduled(card, []ynab.SaveTransaction{booking("2026-12-16", 3000000)}, names, nil, true); len(due) != 0 {
+		t.Errorf("beyond the tolerance: %+v", due)
+	}
+	if due := r.pairScheduled(card, []ynab.SaveTransaction{booking("2026-12-16", -1490340)}, names, nil, true); len(due) != 0 {
+		t.Errorf("a spend: %+v", due)
+	}
+	r.payees = nil
+	if due := r.pairScheduled(card, bookings, names, nil, true); len(due) != 0 {
+		t.Errorf("no transfer payee: %+v", due)
+	}
+}
+
 // TestPairPlannedChronological: bookings of one amount take the open
 // transactions of it in the order of their dates.
 func TestPairPlannedChronological(t *testing.T) {

@@ -770,3 +770,69 @@ func TestSyncPlain(t *testing.T) {
 		t.Errorf("an account by rules: err = %v", err)
 	}
 }
+
+// TestSyncDropsScheduledCopies: an occurrence a booking was entered from,
+// which YNAB entered on its own as well, goes again: the side still
+// uncleared, not one the bank booked.
+func TestSyncDropsScheduledCopies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-11-20","until":"2026-12-05","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-02","amount":-12500,"payee":"REWE Markt","memo":"REWE Markt, Berlin"}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\n"))
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	dir := filepath.Join(state, appName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entered := `[{"id":"sched","date":"2026-12-01","until":"2999-01-01"}]`
+	if err := os.WriteFile(filepath.Join(dir, "sync-entered-"+checkingID+".json"), []byte(entered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/transactions/sched_2026-12-01"):
+			return `{"transaction":{"id":"sched_2026-12-01","date":"2026-12-01","amount":-50000,"cleared":"cleared",
+				"account_id":"` + checkingID + `","subtransactions":[]}}`, true
+		case method == "GET" && strings.HasSuffix(path, "/transactions/sched_t_2026-12-01"):
+			return `{"transaction":{"id":"sched_t_2026-12-01","date":"2026-12-01","amount":50000,"cleared":"uncleared",
+				"account_id":"` + savingsID + `","subtransactions":[]}}`, true
+		}
+		return "", false
+	}}
+	out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "DELETE ") || !strings.Contains(out, "/transactions/sched_t_2026-12-01") {
+		t.Errorf("the uncleared copy is not deleted:\n%s", out)
+	}
+	if strings.Contains(out, "/transactions/sched_2026-12-01\n") {
+		t.Errorf("the booked side is deleted:\n%s", out)
+	}
+	// A copy whose other side the bank booked stays: deleting it would
+	// delete that side too.
+	api.extra = func(method, path string) (string, bool) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/transactions/sched_t_2026-12-01"):
+			return `{"transaction":{"id":"sched_t_2026-12-01","date":"2026-12-01","amount":50000,"cleared":"uncleared",
+				"account_id":"` + savingsID + `","transfer_account_id":"` + checkingID + `",
+				"transfer_transaction_id":"sched_2026-12-01","subtransactions":[]}}`, true
+		case method == "GET" && strings.HasSuffix(path, "/transactions/sched_2026-12-01"):
+			return `{"transaction":{"id":"sched_2026-12-01","date":"2026-12-01","amount":-50000,"cleared":"cleared",
+				"account_id":"` + checkingID + `","subtransactions":[]}}`, true
+		}
+		return "", false
+	}
+	out, err = run(t, api, "--dry-run", "tx", "sync", "--input", path)
+	if !errors.Is(err, ynab.ErrDryRun) {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if strings.Contains(out, "DELETE ") {
+		t.Errorf("a copy with its other side booked is deleted:\n%s", out)
+	}
+}

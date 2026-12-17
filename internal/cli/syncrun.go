@@ -241,6 +241,9 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	if err := r.finishAdvances(acc); err != nil {
 		return nil, err
 	}
+	if err := r.dropScheduledCopies(acc); err != nil {
+		return nil, err
+	}
 	if err := r.finishPending(acc); err != nil {
 		return nil, err
 	}
@@ -676,6 +679,8 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		case ok:
 			// booked as planned
+		case due[i] != nil && due[i].inbound:
+			// a payment into the card: it spends nothing
 		case due[i] != nil:
 			sp.CategoryID = str(due[i].s.CategoryID)
 			spends = append(spends, keyedSpend{Key: imp, Spend: sp})
@@ -839,6 +844,10 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			s := d.s
 			tx.PayeeID, tx.PayeeName = ynab.FromPtr(s.PayeeID), ynab.Nullable[string]{}
 			tx.CategoryID, tx.Memo, tx.FlagColor = ynab.FromPtr(s.CategoryID), ynab.FromPtr(s.Memo), ynab.FromPtr(s.FlagColor)
+			if d.inbound {
+				// the other side of the transfer the schedule pays
+				tx.PayeeID, tx.CategoryID = ynab.Value(r.transferPayee(s.AccountID)), ynab.Nullable[string]{}
+			}
 		} else if cat := spendCategory(spends, fresh[i]); cat != "" {
 			tx.CategoryID = ynab.Value(cat)
 		}
@@ -852,7 +861,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		for _, i := range createIdx {
 			if d := due[i]; d != nil {
 				imp, _ := fresh[i].ImportID.Get()
-				advances = append(advances, schedAdvance{Key: imp, ID: d.s.ID, DateNext: d.date, Amount: *fresh[i].Amount})
+				advances = append(advances, schedAdvance{Key: imp, ID: d.s.ID, DateNext: d.date, Amount: d.amount(*fresh[i].Amount)})
 			}
 		}
 		if err := r.saveAdvances(acc, advances, before); err != nil {
@@ -931,8 +940,16 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 				order = append(order, d.s)
 			}
 			dates[d.s.ID] = append(dates[d.s.ID], d.date)
-			amounts[d.s.ID] = append(amounts[d.s.ID], *fresh[i].Amount)
-			if t := d.s.TransferAccountID; t != nil {
+			amounts[d.s.ID] = append(amounts[d.s.ID], d.amount(*fresh[i].Amount))
+			if d.inbound {
+				// YNAB enters the paying side too.
+				r.shift(d.s.AccountID, -*fresh[i].Amount)
+				if a.dryRun {
+					r.added = append(r.added, ynab.TransactionDetail{TransactionSummary: ynab.TransactionSummary{
+						ID: "transfer:" + strconv.Itoa(len(r.added)), AccountID: d.s.AccountID, Date: *fresh[i].Date,
+						Amount: -*fresh[i].Amount, Cleared: "uncleared", TransferAccountID: new(acc.ID)}})
+				}
+			} else if t := d.s.TransferAccountID; t != nil {
 				// YNAB enters the other side of the transfer too; a dry
 				// run takes it as entered.
 				r.shift(*t, -*fresh[i].Amount)
@@ -944,6 +961,11 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		}
 		for _, sc := range order {
+			// kept first: a run stopped after the schedule moved would
+			// not know of the occurrences any more
+			if err := r.noteEntered(acc, sc, dates[sc.ID]); err != nil {
+				return nil, err
+			}
 			if err := r.advanceScheduled(acc, sc, dates[sc.ID], amounts[sc.ID]); err != nil {
 				return nil, err
 			}
@@ -1727,6 +1749,17 @@ func cents(milli int64) int64 {
 		return milli + 10 - r
 	}
 	return milli
+}
+
+// transferPayee is the id of the payee that transfers to the account, "" for
+// none.
+func (r *syncRun) transferPayee(account string) string {
+	for _, p := range r.payees {
+		if p.TransferAccountID != nil && *p.TransferAccountID == account && !p.Deleted {
+			return p.ID
+		}
+	}
+	return ""
 }
 
 // transferAccount is the account a transfer to the payee goes to, or nil.

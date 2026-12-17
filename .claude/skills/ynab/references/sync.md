@@ -65,7 +65,14 @@ Bookings go in without import id; YNAB's own matching is not used.
    several schedules of one payee the wrong one can be taken when amounts
    are close. The new transaction gets the schedule's payee, category,
    memo, flag; the schedule moves to the occurrence after (a `never` one
-   is deleted). **Split schedules are never used here.** A split schedule
+   is deleted). On a card, a booking into it also takes a payment another
+   account scheduled into the card (amount within
+   `planned.payment_tolerance`), entered as the other side of the
+   transfer: the card's bank often books the payment before the paying
+   account. An occurrence entered on its day or later may be entered by
+   YNAB or its apps too: for 7 days sync deletes such a copy (id
+   `<schedule id>_<date>` or `_t_<date>`) while uncleared and unimported.
+   **Split schedules are never used here.** A split schedule
    is booked only after YNAB entered it on its date, and only by a booking
    of the **exact amount** (first bullet of 2).
 4. **New**: else entered with the category of the payee's latest

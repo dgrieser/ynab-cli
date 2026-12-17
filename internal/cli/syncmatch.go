@@ -49,6 +49,18 @@ type schedDue struct {
 	// date is the date of the occurrence: a schedule stands for one
 	// booking after another, each the next occurrence of the one before.
 	date string
+	// inbound is set for the schedule of another account that pays into
+	// the card the booking is of: the booking is its other side.
+	inbound bool
+}
+
+// amount is what the occurrence of d moves on the account of its schedule,
+// for a booking of amount on the account synced.
+func (d *schedDue) amount(amount int64) int64 {
+	if d.inbound {
+		return -amount
+	}
+	return amount
 }
 
 // nextOccurrence is the occurrence of s after the one of date; "" for none.
@@ -79,6 +91,13 @@ func (r *syncRun) loadScheduled() error {
 // key, of its amount or within planned.tolerance. The payments of a card
 // statement are left to the settling of the payments. Split schedules are
 // left out: their parts cannot follow another amount.
+//
+// On a card, a booking into it may also stand for a payment another account
+// has scheduled into the card, within planned.payment_tolerance, as open
+// transfers into a card do: the bank of the card often books the payment
+// before the paying account, and before the day it is scheduled for. Entered
+// from the schedule, YNAB enters the paying side with it, which the booking
+// of the paying account then books.
 func (r *syncRun) pairScheduled(acc ynab.Account, bookings []ynab.SaveTransaction, names [][]string,
 	adjusted map[int]adjustment, card bool) map[int]*schedDue {
 	m, o := r.m, r.o
@@ -100,9 +119,19 @@ func (r *syncRun) pairScheduled(acc ynab.Account, bookings []ynab.SaveTransactio
 		b := bookings[i]
 		text := bookingText(names[i], b)
 		var pick *ynab.ScheduledTransactionDetail
+		inbound := false
 		for k := range r.sched {
 			s := &r.sched[k]
 			date := cur[s.ID]
+			if card && *b.Amount > 0 && !s.Deleted && date != "" && s.AccountID != acc.ID && len(s.Subtransactions) == 0 &&
+				s.TransferAccountID != nil && *s.TransferAccountID == acc.ID && s.Amount < 0 &&
+				r.transferPayee(s.AccountID) != "" && dayGap(date, *b.Date) <= o.MatchDays &&
+				(o.Planned.Adjust || -s.Amount == *b.Amount) && within(-s.Amount, *b.Amount, int64(m.PaymentPct)) {
+				if pick == nil || dayGap(date, *b.Date) < dayGap(cur[pick.ID], *b.Date) {
+					pick, inbound = s, true
+				}
+				continue
+			}
 			if s.Deleted || date == "" || s.AccountID != acc.ID || len(s.Subtransactions) > 0 ||
 				(card && s.TransferAccountID != nil && s.Amount > 0) || dayGap(date, *b.Date) > o.MatchDays ||
 				(s.Amount < 0) != (*b.Amount < 0) {
@@ -121,11 +150,11 @@ func (r *syncRun) pairScheduled(acc ynab.Account, bookings []ynab.SaveTransactio
 				continue
 			}
 			if pick == nil || dayGap(date, *b.Date) < dayGap(cur[pick.ID], *b.Date) {
-				pick = s
+				pick, inbound = s, false
 			}
 		}
 		if pick != nil {
-			out[i] = &schedDue{s: pick, date: cur[pick.ID]}
+			out[i] = &schedDue{s: pick, date: cur[pick.ID], inbound: inbound}
 			cur[pick.ID] = nextOccurrence(*pick, cur[pick.ID])
 		}
 	}
@@ -324,6 +353,9 @@ func (r *syncRun) finishAdvances(acc ynab.Account) error {
 		}
 		if len(dates) > 0 {
 			notice.Infof("%s: advancing a schedule an earlier sync left", acc.Name)
+			if err := r.noteEntered(acc, s, dates); err != nil {
+				return err
+			}
 			if err := r.advanceScheduled(acc, s, dates, amounts); err != nil {
 				return err
 			}
@@ -331,4 +363,156 @@ func (r *syncRun) finishAdvances(acc ynab.Account) error {
 	}
 	r.clearAdvances(acc)
 	return nil
+}
+
+// schedEntered is an occurrence of a schedule a booking was entered from,
+// dated today or before: one YNAB, or one of its apps, may enter on its own
+// as well, as it enters the occurrences due, unless the schedule moved on
+// first.
+type schedEntered struct {
+	ID   string `json:"id"`
+	Date string `json:"date"`
+	// Until is the last day its copies are looked for.
+	Until string `json:"until"`
+}
+
+// copiesDays is how many days after an occurrence was entered from its
+// schedule the copies YNAB entered of it are looked for.
+const copiesDays = 7
+
+func (r *syncRun) enteredPath(acc ynab.Account) (string, error) {
+	p, err := r.pendingPath(acc)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(p), "sync-entered-"+unsafeName.ReplaceAllString(acc.ID, "_")+".json"), nil
+}
+
+func (r *syncRun) loadEntered(acc ynab.Account) ([]schedEntered, error) {
+	path, err := r.enteredPath(acc)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var list []schedEntered
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return list, nil
+}
+
+func (r *syncRun) saveEntered(acc ynab.Account, list []schedEntered) error {
+	if r.a.dryRun {
+		return nil
+	}
+	path, err := r.enteredPath(acc)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, data, 0o600); err != nil {
+		return fmt.Errorf("keep the occurrences entered from schedules: %w", err)
+	}
+	return nil
+}
+
+// noteEntered keeps the occurrences of schedule s, of the dates given, that
+// bookings were entered from, where YNAB may enter them too: those dated
+// today or before.
+func (r *syncRun) noteEntered(acc ynab.Account, s *ynab.ScheduledTransactionDetail, dates []string) error {
+	today := now().Format(time.DateOnly)
+	var add []schedEntered
+	for _, d := range dates {
+		if d <= today {
+			add = append(add, schedEntered{ID: s.ID, Date: d, Until: addDays(today, copiesDays)})
+		}
+	}
+	if len(add) == 0 || r.a.dryRun {
+		return nil
+	}
+	list, err := r.loadEntered(acc)
+	if err != nil {
+		return err
+	}
+	return r.saveEntered(acc, append(list, add...))
+}
+
+// dropScheduledCopies deletes the transactions YNAB entered on its own from
+// an occurrence a booking was entered from already: by the ids YNAB gives
+// the transactions it enters from a schedule, the schedule's id and the
+// date, with "_t_" for the other side of a transfer. Only those still
+// uncleared, without import, and not matched go; a copy may be only one side
+// of the transfer, its other side gone with the schedule.
+func (r *syncRun) dropScheduledCopies(acc ynab.Account) error {
+	list, err := r.loadEntered(acc)
+	if err != nil || len(list) == 0 {
+		return err
+	}
+	today := now().Format(time.DateOnly)
+	var keep []schedEntered
+	for _, e := range list {
+		if e.Until < today {
+			continue // looked for long enough
+		}
+		keep = append(keep, e)
+		for _, id := range []string{e.ID + "_" + e.Date, e.ID + "_t_" + e.Date} {
+			got, err := r.c.GetTransaction(r.a.ctx, r.plan, id)
+			if ynab.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			t := got.Transaction
+			if mv, ok := r.moved[t.ID]; !copyGoes(t) || r.bookedNow[t.ID] || ok && mv.deleted {
+				continue // kept, or gone with its other side already
+			}
+			// Deleting one side of a transfer deletes the other too: it has
+			// to go as well.
+			if o := t.TransferTransactionID; o != nil {
+				other, err := r.c.GetTransaction(r.a.ctx, r.plan, *o)
+				if err != nil && !ynab.IsNotFound(err) {
+					return err
+				}
+				if err == nil && !other.Transaction.Deleted && (!copyGoes(other.Transaction) || r.bookedNow[*o]) {
+					continue
+				}
+			}
+			ok, err := r.write(func() error { _, err := r.c.DeleteTransaction(r.a.ctx, r.plan, id); return err })
+			if err != nil {
+				return err
+			}
+			// The balances as the rest of the run reads them.
+			r.changed(t.AccountID, t, t.Amount, 0)
+			r.moveTransfer(t, t.Amount, nil, "")
+			what := "deleted"
+			if !ok {
+				what = "would delete"
+			}
+			notice.Infof("%s: %s the copy YNAB entered of the scheduled %s of %s, entered from a booking already",
+				acc.Name, what, ynab.FormatAmount(t.Amount, nil), e.Date)
+		}
+	}
+	return r.saveEntered(acc, keep)
+}
+
+// copyGoes tells whether a copy YNAB entered of a scheduled occurrence may
+// be deleted: only one nothing booked yet.
+func copyGoes(t ynab.TransactionDetail) bool {
+	return !t.Deleted && t.Cleared == "uncleared" && t.ImportID == nil && t.MatchedTransactionID == nil
 }

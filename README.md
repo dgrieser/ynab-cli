@@ -185,8 +185,16 @@ settings of mode rules are an error.
   it is cleared and takes the amount and date of the bank. Else it is entered
   from the next occurrence of a schedule of its payee and amount (within
   `planned.tolerance`) at most `match_days` apart, and the schedule moves on
-  to the occurrence after, or goes when none follows. The rest is entered in
-  the category of the payee's latest transaction.
+  to the occurrence after, or goes when none follows. On a card, a booking
+  into it may also be entered from a payment another account scheduled into
+  the card (within `planned.payment_tolerance`), as the other side of that
+  transfer: the bank of the card often books the payment first. The rest is
+  entered in the category of the payee's latest transaction.
+
+An occurrence entered from a booking on its day or later may be entered by
+YNAB, or one of its apps, as well. For `7` days sync looks for such a copy
+(YNAB gives it the id of the schedule and the date) and deletes it while it
+is uncleared and not imported.
 
 Card purchases the bank has only reserved so far ("Vorgemerkt") are entered
 in mode rules uncleared, with a memo starting `Vorgemerkt:`

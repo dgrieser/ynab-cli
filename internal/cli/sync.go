@@ -96,7 +96,10 @@ mode rules.
           planned.exact_days apart, a reservation, a planned transaction as
           below; or it is entered from the next occurrence of a schedule of
           its payee and amount (within planned.tolerance) at most match_days
-          apart, and the schedule moves on to the occurrence after. The rest
+          apart, and the schedule moves on to the occurrence after; on a
+          card also a payment another account scheduled into it (within
+          planned.payment_tolerance), as the other side of the transfer. A
+          copy YNAB entered of an occurrence entered so goes again. The rest
           is entered in the category of the payee's latest transaction.
           The bookings are cleared, and left for review unless approved.
 
