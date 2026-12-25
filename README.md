@@ -219,7 +219,8 @@ account books them.
   `planned.tolerance` (30 %) of the amount and at most `match_days` apart. A
   bank name counts as the same payee when earlier imports of it got that YNAB
   payee, so "Familienkasse" finds "Kindergeld", or when `payees.aliases`
-  says so.
+  says so. Of an imported name such as "Klarna Bank AB - Purchase at Lidl",
+  only the part before the first " - " counts.
 - **Memos.** The memo of a planned transaction or an estimate can pick out
   its bookings when the payee names differ. `match: aral|shell` in the memo
   (`memo.key`) is a regular expression for the bank name and memo of the

@@ -80,7 +80,8 @@ Bookings go in without import id; YNAB's own matching is not used.
 5. **Payee names**: same payee when the first word of ≥
    `payees.min_word_length` (3) letters of one name is a word of the other
    ("Acme" = "Acme Services GmbH"), or when earlier imports of the bank name got that YNAB payee
-   (learned aliases), or by `payees.aliases`.
+   (learned aliases; only the part of the imported name before the first
+   " - " counts, not the purpose after it), or by `payees.aliases`.
 6. **Memo keys**: `match: REGEX` (`memo.key`) in a planned memo (up to `;`) matches the
    bank name + memo of the booking, case ignored. A reference (≥ 6 letters
    and digits incl. a digit, e.g. contract number) in both memos matches

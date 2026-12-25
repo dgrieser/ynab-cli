@@ -50,6 +50,29 @@ func TestSameName(t *testing.T) {
 	}
 }
 
+// The purpose YNAB's bank link appends to the bank name names no payee: an
+// installment for a purchase at Lidl makes Lidl no alias of Klarna.
+func TestAliasesIgnorePurpose(t *testing.T) {
+	imported := func(payee, bank string) ynab.TransactionDetail {
+		return ynab.TransactionDetail{TransactionSummary: ynab.TransactionSummary{ID: payee, Cleared: "cleared",
+			ImportID: new("YNAB:1"), ImportPayeeNameOriginal: new(bank)}, PayeeName: new(payee)}
+	}
+	existing := []ynab.TransactionDetail{
+		imported("Transfer : Klarna", "Klarna Bank AB - Purchase at Lidl - IBAN: DE00"),
+		imported("Kindergeld", "Bundesagentur für Arbeit - Familien kasse - KG1 - IBAN: DE00"),
+		imported("Groceries", "LIDL 1234"),
+	}
+	for _, c := range []struct{ bank, want string }{
+		{"LIDL SAGT DANKE", "LIDL SAGT DANKE,Groceries"},
+		{"Klarna Bank AB", "Klarna Bank AB,Transfer : Klarna"},
+		{"Bundesagentur für Arbeit - Familienkasse", "Bundesagentur für Arbeit - Familienkasse,Kindergeld"},
+	} {
+		if got := strings.Join(testRules.aliases(existing, c.bank), ","); got != c.want {
+			t.Errorf("aliases(%q) = %s, want %s", c.bank, got, c.want)
+		}
+	}
+}
+
 func TestIsEstimate(t *testing.T) {
 	if !testRules.isEstimate(planned("e", "2026-12-01", "Lidl", -55000, "orange", "")) {
 		t.Error("orange flag is no estimate")

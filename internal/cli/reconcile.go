@@ -294,9 +294,19 @@ func (m matchRules) anySameName(name string, names []string) bool {
 	return false
 }
 
+// bankParty is the counterparty of the bank name of an import: YNAB's bank
+// link appends the purpose and the IBAN to it, as in "Klarna Bank AB -
+// Purchase at Lidl - IBAN: ...", where Lidl is not whom the booking is of.
+func bankParty(name string) string {
+	if party, _, ok := strings.Cut(name, " - "); ok && len(words(party)) > 0 {
+		return party
+	}
+	return name
+}
+
 // aliases returns the names a booking's payee goes by: those given, and
 // with LearnAliases the YNAB payees of earlier imports that had the same
-// bank name as the first.
+// bank name as the first, the purpose in it left out.
 func (m matchRules) aliases(existing []ynab.TransactionDetail, names ...string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -309,13 +319,13 @@ func (m matchRules) aliases(existing []ynab.TransactionDetail, names ...string) 
 	if !m.LearnAliases || len(names) == 0 {
 		return out
 	}
-	name := names[0]
+	name := bankParty(names[0])
 	for _, e := range existing {
 		if e.Deleted || e.PayeeName == nil || seen[*e.PayeeName] {
 			continue
 		}
 		for _, bank := range []*string{e.ImportPayeeNameOriginal, e.ImportPayeeName} {
-			if bank != nil && m.sameName(*bank, name) {
+			if bank != nil && m.sameName(bankParty(*bank), name) {
 				seen[*e.PayeeName] = true
 				out = append(out, *e.PayeeName)
 				break
