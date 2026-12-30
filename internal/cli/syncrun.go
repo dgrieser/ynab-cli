@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -253,6 +254,12 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	for _, b := range fa.Bookings {
 		if b.Reserved {
 			if o.Reservations.Enabled {
+				if shop := paypalMerchant(b.Payee, b.Memo); shop != "" {
+					// an alias of the shop goes before one of PayPal's name
+					if aliasFor(rules, shop) != "" || aliasFor(rules, b.Payee) == "" {
+						b.Payee = shop
+					}
+				}
 				reserved = append(reserved, b)
 			}
 		} else {
@@ -262,14 +269,27 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	fa.Bookings = bookings
 	all := importTransactions(r.prefix, acc.ID, [][]bankcsv.Booking{fa.Bookings}, r.from, o.Approved, r.payees)
 	// The bank name of each booking, by import id; payees.aliases give
-	// some of them the payee to import them to.
-	bankName := map[string]string{}
+	// some of them the payee to import them to. A purchase paid with PayPal
+	// goes by the shop; paidBy keeps the name the bank gave it.
+	bankName, paidBy := map[string]string{}, map[string]string{}
 	for i, id := range importIDs(r.prefix, fa.Bookings) {
-		bankName[id] = fa.Bookings[i].Payee
+		b := fa.Bookings[i]
+		bankName[id] = b.Payee
+		if shop := paypalMerchant(b.Payee, b.Memo); shop != "" {
+			bankName[id], paidBy[id] = shop, b.Payee
+		}
 	}
 	for i, tx := range all {
 		id, _ := tx.ImportID.Get()
-		if payee := aliasFor(rules, bankName[id]); payee != "" {
+		if paidBy[id] != "" {
+			payee := bankName[id]
+			if p := knownPayee(payee, r.payees); p != nil {
+				payee = p.Name
+			}
+			tx = withPayee(tx, payee, r.payees)
+			all[i] = tx
+		}
+		if payee := cmp.Or(aliasFor(rules, bankName[id]), aliasFor(rules, paidBy[id])); payee != "" {
 			all[i] = withPayee(tx, payee, r.payees)
 		}
 	}
@@ -487,9 +507,16 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	// What each new booking is: an open transaction booked, a scheduled one
 	// due, or new.
 	names := make([][]string, len(fresh))
+	// Those a planned transaction may go by: an installment paid to PayPal
+	// may be planned as such, whatever shop the bank names.
+	planNames := make([][]string, len(fresh))
 	for i, tx := range fresh {
 		imp, _ := tx.ImportID.Get()
 		names[i] = m.aliases(existing, bankName[imp], r.payeeName(tx))
+		planNames[i] = names[i]
+		if n := paidBy[imp]; n != "" {
+			planNames[i] = append(slices.Clone(names[i]), n)
+		}
 	}
 	var adjustments []adjustment
 	if len(fresh) > 0 {
@@ -519,7 +546,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		// other side booked takes a booking of its amount only, and keeps
 		// its date.
 		used, done := map[string]bool{}, map[int]bool{}
-		for _, adj := range m.pairPlanned(fresh, names, pairable, o.MatchDays, fa.Kind == "card", false) {
+		for _, adj := range m.pairPlanned(fresh, planNames, pairable, o.MatchDays, fa.Kind == "card", false) {
 			if fixed[adj.Tx.ID] {
 				adj.Date = adj.Tx.Date
 			}
@@ -531,7 +558,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		var restNames [][]string
 		for i := range fresh {
 			if !done[i] {
-				rest, restTx, restNames = append(rest, i), append(restTx, fresh[i]), append(restNames, names[i])
+				rest, restTx, restNames = append(rest, i), append(restTx, fresh[i]), append(restNames, planNames[i])
 			}
 		}
 		var others []ynab.TransactionDetail
@@ -571,7 +598,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	if err := r.loadScheduled(); err != nil {
 		return nil, err
 	}
-	due := r.pairScheduled(acc, fresh, names, adjusted, fa.Kind == "card")
+	due := r.pairScheduled(acc, fresh, planNames, adjusted, fa.Kind == "card")
 	// ignored are the bookings a review said never to enter.
 	ignored := map[int]bool{}
 	if r.review != nil {

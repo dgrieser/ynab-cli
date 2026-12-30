@@ -885,3 +885,73 @@ func TestSyncClearsGuessedCategory(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncPayPalShop: a PayPal purchase at another shop does not book the
+// schedule of a payee earlier paid with PayPal; one at its shop does, and so
+// does one planned as a payment to PayPal.
+func TestSyncPayPalShop(t *testing.T) {
+	for _, c := range []struct {
+		shop, scheduled string
+		booksSchedule   bool
+	}{
+		{"Nintendo", "HP Ink", false},
+		{"HP Deutschland GmbH", "HP Ink", true},
+		{"Picnic GmbH", "PayPal", true},
+	} {
+		path := filepath.Join(t.TempDir(), "bookings.json")
+		data := `{"since":"2026-11-20","until":"2026-12-24","accounts":[
+			{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+				{"date":"2026-12-22","amount":-7190,"payee":"PayPal (Europe) S.a r.l.","memo":"1055 . ` + c.shop + `, Ihr Einkauf bei ` + c.shop + `"}]}]}`
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\n"))
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		earlier := func(id, bank string) string {
+			return `{"id":"` + id + `","date":"2026-11-25","amount":-6990,"cleared":"cleared","account_id":"` + checkingID + `",
+				"import_id":"YNAB:-6990:2026-11-25:` + id + `","payee_name":"HP Ink","import_payee_name_original":"` + bank + `","category_id":"` + rentID + `","subtransactions":[]}`
+		}
+		api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+			switch {
+			case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
+				return `{"transactions":[` + earlier("1", "PayPal (Europe) S.a r.l.") + `,` + earlier("2", "HP Deutschland GmbH") + `],"server_knowledge":1}`, true
+			case method == "GET" && strings.HasSuffix(path, "/scheduled_transactions"):
+				return `{"scheduled_transactions":[{"id":"sched","date_first":"2026-12-25","date_next":"2026-12-25","frequency":"monthly","amount":-6990,
+					"account_id":"` + checkingID + `","payee_id":"p","payee_name":"` + c.scheduled + `","category_id":"` + rentID + `","subtransactions":[]}],"server_knowledge":1}`, true
+			}
+			return "", false
+		}}
+		out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+		if !errors.Is(err, ynab.ErrDryRun) {
+			t.Fatalf("%s: err = %v\n%s", c.shop, err, out)
+		}
+		if got := strings.Contains(out, "/scheduled_transactions/sched"); got != c.booksSchedule {
+			t.Errorf("%s, planned %s: schedule booked %v\n%s", c.shop, c.scheduled, got, out)
+		}
+		if c.booksSchedule {
+			continue
+		}
+		if !strings.Contains(out, `"payee_name": "`+c.shop+`"`) {
+			t.Errorf("%s: not entered to the shop:\n%s", c.shop, out)
+		}
+		// Configured aliases: the shop's goes before PayPal's.
+		for _, a := range []struct{ aliases, want string }{
+			{"    Online: [\"^PayPal\"]\n", "Online"},
+			{"    Online: [\"^PayPal\"]\n    Games: [\"^" + c.shop + "\"]\n", "Games"},
+		} {
+			for _, reserved := range []bool{false, true} {
+				if err := os.WriteFile(path, []byte(strings.Replace(data, `"amount":-7190,`, `"amount":-7190,"reserved":`+strconv.FormatBool(reserved)+`,`, 1)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\npayees:\n  aliases:\n"+a.aliases))
+				out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+				if !errors.Is(err, ynab.ErrDryRun) {
+					t.Fatalf("err = %v\n%s", err, out)
+				}
+				if !strings.Contains(out, `"payee_name": "`+a.want+`"`) {
+					t.Errorf("reserved %v: not entered to %s:\n%s", reserved, a.want, out)
+				}
+			}
+		}
+	}
+}

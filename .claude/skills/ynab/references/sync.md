@@ -85,6 +85,8 @@ Bookings go in without import id; YNAB's own matching is not used.
    ("Acme" = "Acme Services GmbH"), or when earlier imports of the bank name got that YNAB payee
    (learned aliases; only the part of the imported name before the first
    " - " counts, not the purpose after it), or by `payees.aliases`.
+   A PayPal booking goes by the shop in its purpose ("Ihr Einkauf bei X");
+   PayPal's own name teaches no alias, and still matches plans to PayPal.
 6. **Memo keys**: `match: REGEX` (`memo.key`) in a planned memo (up to `;`) matches the
    bank name + memo of the booking, case ignored. A reference (≥ 6 letters
    and digits incl. a digit, e.g. contract number) in both memos matches

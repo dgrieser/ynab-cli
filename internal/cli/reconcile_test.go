@@ -961,3 +961,29 @@ func TestSyncReview(t *testing.T) {
 		}
 	}
 }
+
+// TestPayPalMerchant: a PayPal booking goes by the shop it names, and
+// PayPal's name stands for no payee of an earlier booking.
+func TestPayPalMerchant(t *testing.T) {
+	const bank = "PayPal (Europe) S.a r.l. et Cie, S. C.A."
+	for _, c := range []struct{ name, memo, want string }{
+		{bank, "1055314107136 . Nintendo, Ihr Einkauf bei Nintendo", "Nintendo"},
+		{bank, "1055428715981 PP.6694.PP . HP Deutschland GmbH, Ihr Einkauf bei HP Deutschland GmbH", "HP Deutschland GmbH"},
+		{"PAYPAL", "INSTANT TRANSFER", ""},
+		{"Nintendo", "Ihr Einkauf bei Nintendo", ""},
+	} {
+		if got := paypalMerchant(c.name, c.memo); got != c.want {
+			t.Errorf("paypalMerchant(%q, %q) = %q, want %q", c.name, c.memo, got, c.want)
+		}
+	}
+	held := func(payee, name string) ynab.TransactionDetail {
+		return ynab.TransactionDetail{PayeeName: new(payee), ImportPayeeNameOriginal: new(name)}
+	}
+	existing := []ynab.TransactionDetail{held("HP Ink", bank), held("HP Ink", "HP Deutschland GmbH")}
+	if got := strings.Join(testRules.aliases(existing, bank), ","); got != bank {
+		t.Errorf("PayPal learned %s", got)
+	}
+	if got := strings.Join(testRules.aliases(existing, "HP Deutschland GmbH"), ","); got != "HP Deutschland GmbH,HP Ink" {
+		t.Errorf("the shop learned %s", got)
+	}
+}

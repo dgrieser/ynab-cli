@@ -193,6 +193,10 @@ settings of mode rules are an error.
   category where the amount is more than 3 times the largest of the payee in
   that category (a refund: more than the largest).
 
+A purchase paid with PayPal goes by the shop its purpose names ("Ihr Einkauf
+bei Nintendo"), not by PayPal, whose name teaches no aliases. A payment planned
+as one to PayPal is still found.
+
 An occurrence entered from a booking on its day or later may be entered by
 YNAB, or one of its apps, as well. For `7` days sync looks for such a copy
 (YNAB gives it the id of the schedule and the date) and deletes it while it
