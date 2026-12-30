@@ -189,7 +189,9 @@ settings of mode rules are an error.
   into it may also be entered from a payment another account scheduled into
   the card (within `planned.payment_tolerance`), as the other side of that
   transfer: the bank of the card often books the payment first. The rest is
-  entered in the category of the payee's latest transaction.
+  entered in the category of the payee's latest transaction, or without a
+  category where the amount is more than 3 times the largest of the payee in
+  that category (a refund: more than the largest).
 
 An occurrence entered from a booking on its day or later may be entered by
 YNAB, or one of its apps, as well. For `7` days sync looks for such a copy

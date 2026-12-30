@@ -73,3 +73,39 @@ func TestPairPlannedChronological(t *testing.T) {
 		t.Errorf("pairs = %v", pairs)
 	}
 }
+
+// TestLastCategory: a new transaction takes the category of the payee's
+// latest one, unless its amount is far off those of the payee there.
+func TestLastCategory(t *testing.T) {
+	m := defaultSyncSettings().rules()
+	tx := func(date string, amount int64, payee, cat string) ynab.TransactionDetail {
+		return ynab.TransactionDetail{TransactionSummary: ynab.TransactionSummary{Date: date, Amount: amount, CategoryID: new(cat)},
+			PayeeName: new(payee)}
+	}
+	existing := []ynab.TransactionDetail{
+		tx("2026-12-01", -90000, "PayPal (Europe)", "food"),
+		tx("2026-12-28", -6990, "PayPal (Europe)", "ink"),
+		tx("2026-12-10", -90000, "Kaufland", "food"),
+		tx("2026-12-20", -80, "Kaufland", "food"),
+	}
+	for _, c := range []struct {
+		payee  string
+		amount int64
+		cat    string
+		tooFar bool
+	}{
+		{"PayPal", 100000, "", true}, // a present, not a refund of ink
+		{"PayPal", -90000, "", true},
+		{"PayPal", -7190, "ink", false},
+		{"PayPal", -20970, "ink", false},
+		{"PayPal", 6990, "ink", false}, // a refund
+		{"PayPal", 7000, "", true},
+		{"Kaufland", -150000, "food", false}, // the largest counts, not the latest
+		{"Kaufland", -80, "food", false},
+		{"Unknown", -5000, "", false},
+	} {
+		if cat, tooFar := m.lastCategory([]string{c.payee}, c.amount, existing); cat != c.cat || tooFar != c.tooFar {
+			t.Errorf("%s %d: %q, %v, want %q, %v", c.payee, c.amount, cat, tooFar, c.cat, c.tooFar)
+		}
+	}
+}

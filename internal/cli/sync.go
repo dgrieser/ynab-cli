@@ -100,7 +100,9 @@ mode rules.
           card also a payment another account scheduled into it (within
           planned.payment_tolerance), as the other side of the transfer. A
           copy YNAB entered of an occurrence entered so goes again. The rest
-          is entered in the category of the payee's latest transaction.
+          is entered in the category of the payee's latest transaction, or
+          without one where the amount is more than 3 times the largest of
+          the payee in that category (a refund: more than the largest).
           The bookings are cleared, and left for review unless approved.
 
 A card purchase the bank has only reserved ("Vorgemerkt") is entered, by

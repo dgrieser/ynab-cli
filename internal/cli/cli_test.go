@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -834,5 +835,53 @@ func TestSyncDropsScheduledCopies(t *testing.T) {
 	}
 	if strings.Contains(out, "DELETE ") {
 		t.Errorf("a copy with its other side booked is deleted:\n%s", out)
+	}
+}
+
+// TestSyncClearsGuessedCategory: a booking far off the payee's amounts is
+// entered without a category, and the one YNAB gives it anyway goes again,
+// for a reservation too.
+func TestSyncClearsGuessedCategory(t *testing.T) {
+	for _, reserved := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "bookings.json")
+		data := `{"since":"2026-11-20","until":"2026-12-05","accounts":[
+			{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+				{"date":"2026-12-02","amount":100000,"payee":"PayPal","memo":"INSTANT TRANSFER","reserved":` + strconv.FormatBool(reserved) + `}]}]}`
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\n"))
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		memo := "INSTANT TRANSFER"
+		if reserved {
+			memo = "Vorgemerkt: " + memo
+		}
+		api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+			switch {
+			case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
+				return `{"transactions":[{"id":"ink","date":"2026-11-28","amount":-6990,"cleared":"cleared","account_id":"` + checkingID + `",
+					"import_id":"YNAB:-6990:2026-11-28:1","payee_name":"PayPal (Europe)","category_id":"` + rentID + `","subtransactions":[]}],"server_knowledge":1}`, true
+			case method == "POST" && strings.HasSuffix(path, "/transactions"):
+				return `{"transaction_ids":["new"],"transactions":[{"id":"new","date":"2026-12-02","amount":100000,"cleared":"cleared",
+					"account_id":"` + checkingID + `","payee_name":"PayPal","memo":"` + memo + `","category_id":"` + rentID + `","subtransactions":[]}],"server_knowledge":2}`, true
+			case method == "PUT" && strings.HasSuffix(path, "/transactions/new"):
+				return `{"transaction":{"id":"new","date":"2026-12-02","amount":100000,"cleared":"cleared","account_id":"` + checkingID + `","subtransactions":[]}}`, true
+			}
+			return "", false
+		}}
+		out, err := run(t, api, "tx", "sync", "--input", path)
+		if err != nil {
+			t.Fatalf("reserved %v: err = %v\n%s", reserved, err, out)
+		}
+		if len(api.requests) != 2 || !strings.HasPrefix(api.requests[0], "POST ") || !strings.HasSuffix(api.requests[1], "/transactions/new") {
+			t.Fatalf("reserved %v: requests = %v", reserved, api.requests)
+		}
+		sent := api.bodies[0]["transactions"].([]any)[0].(map[string]any)
+		put := api.bodies[1]["transaction"].(map[string]any)
+		for what, body := range map[string]map[string]any{"entered": sent, "changed": put} {
+			if cat, ok := body["category_id"]; !ok || cat != nil {
+				t.Errorf("reserved %v: %s with category %v, %v", reserved, what, cat, ok)
+			}
+		}
 	}
 }

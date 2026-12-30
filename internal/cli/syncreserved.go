@@ -85,8 +85,10 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 		if payee := aliasFor(rules, b.Payee); payee != "" {
 			tx = withPayee(tx, payee, r.payees)
 		}
-		if cat := m.lastCategory(m.aliases(existing, b.Payee, r.payeeName(tx)), existing); cat != "" {
+		if cat, tooFar := m.lastCategory(m.aliases(existing, b.Payee, r.payeeName(tx)), b.Amount, existing); cat != "" {
 			tx.CategoryID = ynab.Value(cat)
+		} else if tooFar {
+			tx.CategoryID = ynab.Null[string]()
 		}
 		create = append(create, tx)
 	}
@@ -118,6 +120,13 @@ func (r *syncRun) syncReserved(acc ynab.Account, reserved []bankcsv.Booking, com
 			return res, err
 		}
 		if ok {
+			var clear []string
+			for i, id := range createdIDs(create, created.Transactions) {
+				if create[i].CategoryID.IsNull() && id != "" {
+					clear = append(clear, id)
+				}
+			}
+			r.clearCategories(created.Transactions, clear)
 			res.added = created.Transactions
 		} else {
 			for i, tx := range create {

@@ -659,6 +659,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	// What the bookings spend uses up estimates: those new or due from a
 	// schedule, and those that book a reservation, which spent nothing yet.
 	var spends []keyedSpend
+	noCategory := map[int]bool{} // the amount is too far off the payee's
 	for i, tx := range fresh {
 		if ignored[i] {
 			continue
@@ -685,7 +686,7 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			sp.CategoryID = str(due[i].s.CategoryID)
 			spends = append(spends, keyedSpend{Key: imp, Spend: sp})
 		default:
-			sp.CategoryID = m.lastCategory(names[i], existing)
+			sp.CategoryID, noCategory[i] = m.lastCategory(names[i], *tx.Amount, existing)
 			spends = append(spends, keyedSpend{Key: imp, Spend: sp})
 		}
 	}
@@ -831,8 +832,8 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	}
 
 	// The others are entered: from their schedule where one is due, or new,
-	// in the category of the payee's latest transaction. Without import id,
-	// YNAB matches none of them.
+	// in the category of the payee's latest transaction, or in none where the
+	// amount is too far off. Without import id, YNAB matches none of them.
 	var create []ynab.SaveTransaction
 	var createIdx []int
 	for i, tx := range fresh {
@@ -850,6 +851,8 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		} else if cat := spendCategory(spends, fresh[i]); cat != "" {
 			tx.CategoryID = ynab.Value(cat)
+		} else if noCategory[i] {
+			tx.CategoryID = ynab.Null[string]()
 		}
 		create = append(create, tx)
 		createIdx = append(createIdx, i)
@@ -877,9 +880,17 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			return nil, err
 		}
 		ids := createdIDs(create, got.Transactions)
+		var clear []string // YNAB gave these a category of its own
+		for k, i := range createIdx {
+			if noCategory[i] && ids[k] != "" {
+				clear = append(clear, ids[k])
+			}
+		}
 		category := map[string]string{}
 		for _, t := range got.Transactions {
-			category[t.ID] = str(t.CategoryID)
+			if !slices.Contains(clear, t.ID) {
+				category[t.ID] = str(t.CategoryID)
+			}
 		}
 		recount := false
 		for k, i := range createIdx {
@@ -908,10 +919,11 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			}
 		}
 		if ok {
-			shown = append(shown, got.Transactions...)
 			if err := r.saveLinks(acc, keep); err != nil {
 				return nil, err
 			}
+			r.clearCategories(got.Transactions, clear)
+			shown = append(shown, got.Transactions...)
 		}
 		notice.Infof("%s: %d entered, %d of them from their schedules", acc.Name, len(create), len(due))
 		if recount && o.Estimates.Enabled {
@@ -1432,16 +1444,63 @@ func withPayee(tx ynab.SaveTransaction, name string, payees []ynab.Payee) ynab.S
 	return tx
 }
 
+// categoryFactor is how many times the largest amount of a payee in a
+// category a new one may be to go into that category too.
+const categoryFactor = 3
+
 // lastCategory is the category of the latest transaction of a payee by one
 // of names: the one YNAB gives a new transaction of it. "" where none has one.
-func (m matchRules) lastCategory(names []string, existing []ynab.TransactionDetail) string {
-	cat, date := "", ""
+// It is "" and tooFar true where amount says it is something else: more than
+// categoryFactor times the largest of the payee in that category, or, the
+// other way round (a refund), more than the largest.
+func (m matchRules) lastCategory(names []string, amount int64, existing []ynab.TransactionDetail) (cat string, tooFar bool) {
+	date := ""
+	var same []ynab.TransactionDetail
 	for _, e := range existing {
-		if !e.Deleted && e.CategoryID != nil && e.Date >= date && m.anySameName(str(e.PayeeName), names) {
+		if e.Deleted || e.CategoryID == nil || !m.anySameName(str(e.PayeeName), names) {
+			continue
+		}
+		same = append(same, e)
+		if e.Date >= date {
 			cat, date = *e.CategoryID, e.Date
 		}
 	}
-	return cat
+	if cat == "" {
+		return "", false
+	}
+	for _, e := range same {
+		if *e.CategoryID != cat {
+			continue
+		}
+		limit := abs(e.Amount)
+		if (e.Amount < 0) == (amount < 0) {
+			limit *= categoryFactor
+		}
+		if abs(amount) <= limit {
+			return cat, false
+		}
+	}
+	return "", true
+}
+
+// clearCategories takes the category YNAB gave the transactions of ids on
+// its own, by their payee, off again. They are entered: one that keeps its
+// category is worth a warning, not a failed run.
+func (r *syncRun) clearCategories(created []ynab.TransactionDetail, ids []string) {
+	for i, t := range created {
+		if t.CategoryID == nil || !slices.Contains(ids, t.ID) {
+			continue
+		}
+		if _, err := r.write(func() error {
+			_, err := r.c.UpdateTransaction(r.a.ctx, r.plan, t.ID,
+				ynab.PutTransactionWrapper{Transaction: ynab.SaveTransaction{CategoryID: ynab.Null[string]()}})
+			return err
+		}); err != nil {
+			notice.Warnf("%s: the category YNAB guessed stays, check it: %v", txLabel(t), err)
+			continue
+		}
+		created[i].CategoryID, created[i].CategoryName = nil, nil
+	}
 }
 
 // createPayment plans the payment of the statement that ends on end, of

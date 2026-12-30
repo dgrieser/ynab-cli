@@ -76,7 +76,10 @@ Bookings go in without import id; YNAB's own matching is not used.
    is booked only after YNAB entered it on its date, and only by a booking
    of the **exact amount** (first bullet of 2).
 4. **New**: else entered with the category of the payee's latest
-   transaction, cleared, unapproved unless `approved: true`.
+   transaction, cleared, unapproved unless `approved: true`. Without a
+   category where the amount is more than 3 times the largest of the payee
+   in that category in the fetched range (opposite sign, a refund: more than
+   the largest). Reservations too. Look for uncategorized ones after a run.
 5. **Payee names**: same payee when the first word of ≥
    `payees.min_word_length` (3) letters of one name is a word of the other
    ("Acme" = "Acme Services GmbH"), or when earlier imports of the bank name got that YNAB payee
