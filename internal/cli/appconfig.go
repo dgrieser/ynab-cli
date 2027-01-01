@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/goccy/go-yaml"
+	"github.com/mittwald/cli-kit/fsx"
 )
 
 // appConfig holds the settings of ynab-cli other than those of sync: the
@@ -91,30 +92,19 @@ func saveAppConfig(c appConfig) (string, error) {
 }
 
 // writeFileAtomic writes data to path whole or not at all, creating the
-// directory where it is missing.
+// directory where it is missing. Where path is a link, the file it points to
+// is replaced, and the link stays, unless that file is missing.
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	} else if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// It leads nowhere, and fsx writes over no link.
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Chmod(mode)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-	}
-	return err
+	return fsx.WriteFile(path, data, mode)
 }

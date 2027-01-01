@@ -65,8 +65,11 @@ func (s *setup) histories() map[string]accountHistory {
 	if err != nil {
 		return out
 	}
+	stop := s.wait("Reading the past transactions")
+	defer stop()
 	sched, err := s.a.client.GetScheduledTransactions(s.a.ctx, plan, 0)
 	if err != nil {
+		stop()
 		s.say("The past transactions cannot be read, the suggestions are general ones: %v", err)
 		return out
 	}
@@ -78,6 +81,7 @@ func (s *setup) histories() map[string]accountHistory {
 			}
 			res, err := s.a.client.GetTransactionsByAccount(s.a.ctx, plan, acc.ID, ynab.TransactionFilter{SinceDate: since})
 			if err != nil {
+				stop()
 				s.say("The past transactions of %s cannot be read: %v", acc.Name, err)
 				break
 			}

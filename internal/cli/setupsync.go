@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -689,7 +688,7 @@ func (s *setup) askBills(cfg *syncSettings) error {
 	offer := s.suggest(days, cfg.MatchDays)
 	s.hint("Example: 7 lets Netflix planned on 03.12. be the Netflix booking of 09.12.")
 	var err error
-	if cfg.MatchDays, err = s.askInt("How many days early or late may a bill be booked?", offer, 0); err != nil {
+	if cfg.MatchDays, err = s.q.Number("How many days early or late may a bill be booked?", offer, 0); err != nil {
 		return err
 	}
 	if cfg.Planned.Adjust, err = s.q.Confirm("Correct a planned transaction when the bank books another amount?", cfg.Planned.Adjust); err != nil {
@@ -698,7 +697,7 @@ func (s *setup) askBills(cfg *syncSettings) error {
 	if cfg.Planned.Adjust {
 		offer := s.suggest(pct, cfg.Planned.Tolerance)
 		s.hint("Example: 30 lets a bill planned at 100.00 be booked at 70.00 to 130.00.")
-		if cfg.Planned.Tolerance, err = s.askInt("How many percent may a bill differ from what you planned?", offer, 0); err != nil {
+		if cfg.Planned.Tolerance, err = s.q.Number("How many percent may a bill differ from what you planned?", offer, 0); err != nil {
 			return err
 		}
 	}
@@ -710,7 +709,7 @@ func (s *setup) askBills(cfg *syncSettings) error {
 		return nil
 	}
 	s.hint("Example: 10 lets -49.99 to Amazon on 01.12. be a booking of -49.99 to AMZN Mktp on 10.12.")
-	if cfg.Planned.ExactDays, err = s.askInt("How many days apart may a booking of exactly the planned amount be, whatever its payee?", cfg.Planned.ExactDays, 0); err != nil {
+	if cfg.Planned.ExactDays, err = s.q.Number("How many days apart may a booking of exactly the planned amount be, whatever its payee?", cfg.Planned.ExactDays, 0); err != nil {
 		return err
 	}
 	s.hint(`Example: a planned -60.00 "Fuel" with the memo "match: Aral|Shell" takes the bookings of Aral or Shell.`)
@@ -723,7 +722,7 @@ func (s *setup) askBills(cfg *syncSettings) error {
 	}
 	if cfg.Memo.Key != "" {
 		s.hint(`Example: 50 lets that -60.00 "match: Aral|Shell" be booked at -30.00 to -90.00.`)
-		if cfg.Memo.Tolerance, err = s.askInt("How many percent may the amount differ then?", cfg.Memo.Tolerance, 0); err != nil {
+		if cfg.Memo.Tolerance, err = s.q.Number("How many percent may the amount differ then?", cfg.Memo.Tolerance, 0); err != nil {
 			return err
 		}
 	}
@@ -745,13 +744,13 @@ func (s *setup) askShops(cfg *syncSettings) error {
 	s.hint("Sync gives a new booking the category its shop had last, unless the amount is unusually high. 0 is no limit.")
 	s.hint("Example: with 3, a shop you paid at most 10.00 keeps its category up to 30.00; 100.00 waits for you.")
 	var err error
-	if cfg.Categories.MaxFactor, err = s.askInt("Up to how many times the highest amount so far may a booking take that category?",
+	if cfg.Categories.MaxFactor, err = s.q.Number("Up to how many times the highest amount so far may a booking take that category?",
 		offer, 0); err != nil {
 		return err
 	}
 	if s.finer {
 		s.hint("Example: 1 gives a refund of up to 10.00 the category of a purchase of 10.00; 20.00 waits for you. 0 is no limit.")
-		if cfg.Categories.RefundFactor, err = s.askInt("Up to how many times the highest purchase may a refund take its category?", cfg.Categories.RefundFactor, 0); err != nil {
+		if cfg.Categories.RefundFactor, err = s.q.Number("Up to how many times the highest purchase may a refund take its category?", cfg.Categories.RefundFactor, 0); err != nil {
 			return err
 		}
 	}
@@ -918,12 +917,12 @@ func (s *setup) askServices(cfg *syncSettings) error {
 func (s *setup) cardMatching(cfg *syncSettings, h accountHistory) error {
 	var err error
 	s.hint("Example: with 10, a purchase of 11.12. is on the statement of 10.01.")
-	if cfg.Cards.StatementDay, err = s.askInt("On which day of the month does the card statement close, if the bank does not say?", cfg.Cards.StatementDay, 1); err != nil {
+	if cfg.Cards.StatementDay, err = s.q.Number("On which day of the month does the card statement close, if the bank does not say?", cfg.Cards.StatementDay, 1); err != nil {
 		return err
 	}
 	if s.finer {
 		s.hint("Example: 25 takes a transfer into the card up to 04.01. as the payment of the statement of 10.12.")
-		if cfg.Cards.PaymentDays, err = s.askInt("How many days after a statement is it paid at the latest?", cfg.Cards.PaymentDays, 1); err != nil {
+		if cfg.Cards.PaymentDays, err = s.q.Number("How many days after a statement is it paid at the latest?", cfg.Cards.PaymentDays, 1); err != nil {
 			return err
 		}
 	}
@@ -1046,7 +1045,7 @@ func (s *setup) askEstimateMinimum(cfg *syncSettings) error {
 	}
 	c.EstimateMinimum = []string{"", estimateAverage, estimateMedian}[i]
 	if c.EstimateMinimum != "" && s.finer {
-		if c.EstimateMonths, err = s.askInt("How many past statements should count for that?", c.EstimateMonths, 1); err != nil {
+		if c.EstimateMonths, err = s.q.Number("How many past statements should count for that?", c.EstimateMonths, 1); err != nil {
 			return err
 		}
 	}
@@ -1133,20 +1132,6 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
-}
-
-func (s *setup) askInt(prompt string, def, min int) (int, error) {
-	for {
-		v, err := s.q.Ask(prompt, strconv.Itoa(def))
-		if err != nil {
-			return 0, err
-		}
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err == nil && n >= min {
-			return n, nil
-		}
-		s.say("Give a whole number of at least %d.", min)
-	}
 }
 
 // saveSync writes the settings that differ from the defaults to sync.yaml.

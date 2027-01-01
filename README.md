@@ -416,7 +416,9 @@ imports nothing.
 The listings take `--last-knowledge N` for what changed since the
 `server_knowledge` of an earlier answer (`-o json`). `ynab completion` writes
 shell completion scripts, which complete names of plans, accounts,
-categories and payees.
+categories and payees. The names
+offered are kept for ten minutes in the cache directory
+(`~/.cache/ynab-cli`).
 
 ## Development
 

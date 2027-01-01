@@ -22,6 +22,8 @@ var errSetupCancelled = errors.New("setup cancelled")
 type asker interface {
 	// Ask asks for a line of text; def is what Enter alone answers.
 	Ask(prompt, def string) (string, error)
+	// Number asks for a whole number of at least min.
+	Number(prompt string, def, min int) (int, error)
 	// Secret asks for a line of text without showing it.
 	Secret(prompt string) (string, error)
 	// Confirm asks a yes-or-no question.
@@ -108,6 +110,15 @@ func (t termAsker) Ask(prompt, def string) (string, error) {
 		t.keep(prompt, v)
 	}
 	return v, t.wrap(err)
+}
+
+func (t termAsker) Number(prompt string, def, min int) (int, error) {
+	v, err := pick.Number(t.in, t.out, pick.NumberOptions{Prompt: plain(prompt), Value: float64(def),
+		Min: float64(min), Max: float64(max(def, 9999))})
+	if err == nil {
+		t.keep(prompt, strconv.Itoa(int(v)))
+	}
+	return int(v), t.wrap(err)
 }
 
 func (t termAsker) Secret(prompt string) (string, error) {
@@ -218,6 +229,19 @@ func (l *lineAsker) Ask(prompt, def string) (string, error) {
 		return def, nil
 	}
 	return s, nil
+}
+
+func (l *lineAsker) Number(prompt string, def, min int) (int, error) {
+	for {
+		v, err := l.Ask(prompt, strconv.Itoa(def))
+		if err != nil {
+			return 0, err
+		}
+		if n, err := strconv.Atoi(v); err == nil && n >= min {
+			return n, nil
+		}
+		_, _ = fmt.Fprintf(l.out, "Give a whole number of at least %d.\n", min)
+	}
 }
 
 func (l *lineAsker) Secret(prompt string) (string, error) {

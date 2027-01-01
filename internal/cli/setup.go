@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/mittwald/cli-kit/browser"
+	"github.com/mittwald/cli-kit/spinner"
 	"github.com/mittwald/cli-kit/theme"
 
 	"github.com/mittwald/cli-kit/secret"
@@ -168,8 +170,19 @@ func (s *setup) stepToken() error {
 			}
 		}
 	}
-	s.say("Create a personal access token at https://app.ynab.com/settings/developer")
+	s.say("Create a personal access token at %s", tokenURL)
 	s.say("(Developer Settings, New Token) and paste it here.")
+	if _, ok := s.q.(termAsker); ok {
+		open, err := s.q.Confirm("Open the page in your browser?", true)
+		if err != nil {
+			return err
+		}
+		if open {
+			if err := browser.Open(s.a.ctx, tokenURL); err != nil {
+				s.say("The browser cannot be opened: %v", err)
+			}
+		}
+	}
 	for {
 		token, err := s.q.Secret("YNAB personal access token")
 		if err != nil {
@@ -294,4 +307,17 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// tokenURL is where access tokens are created.
+const tokenURL = "https://app.ynab.com/settings/developer"
+
+// wait shows on a terminal that something takes a while, until the function
+// it returns is called; calling it again does nothing.
+func (s *setup) wait(text string) func() {
+	f, ok := s.w.(*os.File)
+	if !ok || !term.IsTerminal(f) {
+		return func() {}
+	}
+	return spinner.Start(f, text, spinner.Options{}).Stop
 }

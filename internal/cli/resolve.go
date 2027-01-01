@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/mittwald/cli-kit/cobrax"
 	"github.com/mittwald/cli-kit/pick"
 	"github.com/spf13/cobra"
 
@@ -287,10 +290,16 @@ func (a *app) findPayee(query string) (string, error) {
 	return choose("payee", query, cands)
 }
 
-// Shell completion of names. It runs without a plan's lists in memory and
-// gives up silently when the API cannot be reached.
+// Shell completion of names. It gives up silently when the API cannot be
+// reached.
 
-func (a *app) completeNames(list func() ([]string, error)) cobra.CompletionFunc {
+// completionTTL is how long the names offered are kept: each list costs a
+// request of the 200 an hour the API allows.
+const completionTTL = 10 * time.Minute
+
+// completeNames completes the names list gives, which are of kind. They are
+// kept per token, API and plan.
+func (a *app) completeNames(kind string, list func() ([]string, error)) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, typed string) ([]cobra.Completion, cobra.ShellCompDirective) {
 		if a.client == nil {
 			token, _, err := a.tokenResolver().Lookup()
@@ -299,23 +308,35 @@ func (a *app) completeNames(list func() ([]string, error)) cobra.CompletionFunc 
 			}
 			a.client = a.newClient(token)
 		}
-		names, err := list()
+		plan := a.plan
+		if kind == "plans" {
+			plan = ""
+		}
+		cache := cobrax.CompletionCache[[]string]{App: appName, TTL: completionTTL,
+			Keep: func(names []string) bool { return len(names) > 0 }}
+		scope := strings.Join([]string{kind, plan, a.client.BaseURL, a.client.Token}, "\x00")
+		names, err := cache.Get(a.ctx, scope, func(ctx context.Context) ([]string, error) {
+			old := a.ctx
+			defer func() { a.ctx = old }()
+			a.ctx = ctx
+			return list()
+		})
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 		var out []cobra.Completion
-		lower := strings.ToLower(typed)
+		lower := strings.ToLower(typed) // as names are matched
 		for _, n := range names {
 			if strings.HasPrefix(strings.ToLower(n), lower) {
 				out = append(out, n)
 			}
 		}
-		return out, cobra.ShellCompDirectiveNoFileComp
+		return cobrax.SafeCompletions(out), cobra.ShellCompDirectiveNoFileComp
 	}
 }
 
 func (a *app) completePlans(cmd *cobra.Command, args []string, typed string) ([]cobra.Completion, cobra.ShellCompDirective) {
-	return a.completeNames(func() ([]string, error) {
+	return a.completeNames("plans", func() ([]string, error) {
 		plans, err := a.plans()
 		names := make([]string, len(plans))
 		for i, p := range plans {
@@ -326,7 +347,7 @@ func (a *app) completePlans(cmd *cobra.Command, args []string, typed string) ([]
 }
 
 func (a *app) completeAccounts() cobra.CompletionFunc {
-	return a.completeNames(func() ([]string, error) {
+	return a.completeNames("accounts", func() ([]string, error) {
 		accounts, err := a.accounts()
 		var names []string
 		for _, acc := range accounts {
@@ -339,7 +360,7 @@ func (a *app) completeAccounts() cobra.CompletionFunc {
 }
 
 func (a *app) completeCategories() cobra.CompletionFunc {
-	return a.completeNames(func() ([]string, error) {
+	return a.completeNames("categories", func() ([]string, error) {
 		groups, err := a.categoryGroups()
 		var names []string
 		for _, g := range groups {
@@ -354,7 +375,7 @@ func (a *app) completeCategories() cobra.CompletionFunc {
 }
 
 func (a *app) completeCategoryGroups() cobra.CompletionFunc {
-	return a.completeNames(func() ([]string, error) {
+	return a.completeNames("category groups", func() ([]string, error) {
 		groups, err := a.categoryGroups()
 		var names []string
 		for _, g := range groups {
@@ -367,7 +388,7 @@ func (a *app) completeCategoryGroups() cobra.CompletionFunc {
 }
 
 func (a *app) completePayees() cobra.CompletionFunc {
-	return a.completeNames(func() ([]string, error) {
+	return a.completeNames("payees", func() ([]string, error) {
 		payees, err := a.payeeList()
 		var names []string
 		for _, p := range payees {

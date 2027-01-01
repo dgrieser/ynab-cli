@@ -62,10 +62,16 @@ type app struct {
 	cache  cache
 }
 
-// Root returns the command line.
 // verbose shows the debug notices.
 var verbose bool
 
+// newNotices prints the notices: with dates, paths, percentages and the like
+// in the color of what they are.
+func newNotices(debug bool) *notice.Printer {
+	return notice.New(notice.Options{Theme: notice.Line.WithAutoHighlight(), Debug: debug})
+}
+
+// Root returns the command line.
 func Root() *cobra.Command {
 	a := &app{ctx: context.Background()}
 	root := &cobra.Command{
@@ -76,9 +82,7 @@ func Root() *cobra.Command {
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
 			a.out = cmd.OutOrStdout()
-			if verbose {
-				notice.Use(notice.New(notice.Options{Debug: true}))
-			}
+			notice.Use(newNotices(verbose))
 			a.ctx = cmd.Context()
 			if a.ctx == nil {
 				a.ctx = context.Background()

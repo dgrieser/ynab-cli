@@ -3,8 +3,6 @@ package cli
 import (
 	"bytes"
 	"io"
-
-	"github.com/mittwald/cli-kit/notice"
 )
 
 // aqLogFilter passes on what AqBanking writes to stderr but its log lines,
@@ -95,4 +93,4 @@ func showAqLog(line string) {
 	aqLogPrinter.Debugf("%s", line)
 }
 
-var aqLogPrinter = notice.New(notice.Options{Debug: true})
+var aqLogPrinter = newNotices(true)

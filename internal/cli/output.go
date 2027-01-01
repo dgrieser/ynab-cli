@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"io"
 	"regexp"
 
 	"github.com/mittwald/cli-kit/format"
@@ -20,7 +22,15 @@ func (a *app) structured() bool {
 // emit writes v as JSON or YAML, or calls text for the other formats.
 func (a *app) emit(v any, text func() error) error {
 	if a.structured() {
-		return format.Write(a.out, a.output, v)
+		if a.output != format.JSON || !term.IsTerminal(a.out) {
+			return format.Write(a.out, a.output, v)
+		}
+		var buf bytes.Buffer
+		if err := format.Write(&buf, a.output, v); err != nil {
+			return err
+		}
+		_, err := io.WriteString(a.out, theme.Active().For(a.out).PaintJSON(buf.String()))
+		return err
 	}
 	return text()
 }
