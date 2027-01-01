@@ -18,6 +18,12 @@ type appConfig struct {
 	Plan string `yaml:"plan,omitempty"`
 	// PlanName is the name the plan had when it was chosen, for the reader.
 	PlanName string `yaml:"plan_name,omitempty"`
+	// Limits are how far below 0 accounts may go, by name or id: overdrafts
+	// and the limits of credit cards. Optional; YNAB does not know them.
+	Limits map[string]string `yaml:"limits,omitempty"`
+
+	// comments are those of the file, which saving it keeps.
+	comments yaml.CommentMap
 }
 
 // configDir is the configuration directory of ynab-cli.
@@ -55,10 +61,17 @@ func loadAppConfig() (appConfig, error) {
 	if err != nil {
 		return c, err
 	}
-	if err := yaml.UnmarshalWithOptions(data, &c, yaml.Strict()); err != nil {
+	comments := yaml.CommentMap{}
+	if err := yaml.UnmarshalWithOptions(data, &c, yaml.Strict(), yaml.CommentToMap(comments)); err != nil {
 		return c, fmt.Errorf("%s: %w", path, err)
 	}
+	c.comments = comments
 	return c, nil
+}
+
+// yaml is the configuration as the file holds it.
+func (c appConfig) yaml() ([]byte, error) {
+	return yaml.MarshalWithOptions(c, yaml.WithComment(c.comments))
 }
 
 // saveAppConfig writes config.yaml.
@@ -67,7 +80,7 @@ func saveAppConfig(c appConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data, err := yaml.Marshal(c)
+	data, err := c.yaml()
 	if err != nil {
 		return "", err
 	}

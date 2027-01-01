@@ -35,7 +35,8 @@ func (a *app) setupCommand() *cobra.Command {
      - how bookings are matched to what is planned in YNAB;
      - tries a dry run;
      - installs a systemd timer that syncs on its own, with the PIN in a
-       file only you can read.
+       file only you can read;
+  4. if you like, the overdraft and card limits of your accounts.
 
 Every step shows what it is going to do first, and can be skipped. Commands
 that need root, such as installing a package, are shown for you to run.
@@ -131,6 +132,9 @@ func (s *setup) run(ctx context.Context) error {
 		return err
 	}
 	if err := s.stepSync(ctx); err != nil {
+		return err
+	}
+	if err := s.stepLimits(); err != nil {
 		return err
 	}
 	s.say("\nDone. 'ynab --help' lists the commands.")

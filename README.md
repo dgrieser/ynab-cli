@@ -28,13 +28,14 @@ It needs Go 1.27 or newer.
 
 `ynab setup` walks through all of it: it asks for the access token, checks it
 and stores it, asks for the plan to use by default, and sets up the sync of
-bank accounts (below) if you want it. It suggests settings from your
+bank accounts (below) if you want it. At the end you can enter overdraft and
+card limits. It suggests settings from your
 transactions of the last 180 days, such as how late bills are booked and when
 the card is paid. Run it again to change an answer; it offers the current ones.
 
 `ynab setup edit` changes one group of the settings of the sync without the
-rest: `matching`, `bills`, `shops`, `estimates` or `cards`. It asks which, or
-takes the name: `ynab setup edit cards`.
+rest: `matching`, `bills`, `shops`, `estimates` or `cards`; `limits` changes the
+limits of accounts. It asks which, or takes the name: `ynab setup edit cards`.
 
 By hand: create a personal access token at
 <https://app.ynab.com/settings/developer>. Then either store it in the keyring
@@ -57,6 +58,19 @@ Commands work on the plan `--plan NAME` or `YNAB_PLAN` names, else on the
 default plan set with `ynab plans use NAME` (kept in
 `~/.config/ynab-cli/config.yaml`), else on the plan you used last.
 `ynab plans use --clear` removes the default.
+
+The same file can keep how far below 0 an account may go, such as an overdraft
+or the limit of a credit card, which YNAB does not know. It is optional:
+`ynab accounts limit Checking 3500` sets it, `ynab accounts limit` shows what
+is left, as does `ynab accounts list`. `ynab setup` and `ynab setup edit limits`
+ask for them too. They keep it by the id of the account; written by hand, the
+name works as well, and counts in every plan.
+
+```yaml
+limits:
+  Checking: 3500
+  Mastercard: 2000
+```
 
 ## Examples
 
@@ -381,7 +395,7 @@ accounts:
 |---|---|
 | `user` | the user of the token |
 | `plans list \| get \| settings \| use` | plans, a whole plan (or what changed since `--last-knowledge`), its formats, the default plan |
-| `accounts list \| get \| create` | accounts |
+| `accounts list \| get \| create \| limit` | accounts, and how far below 0 they may go |
 | `categories list \| get \| create \| update \| assign` | categories, also for one month (`--month`), the amount assigned in a month |
 | `category-groups list \| create \| update` | category groups |
 | `months list \| get` | plan months |
@@ -393,7 +407,7 @@ accounts:
 | `payees list \| get \| create \| update \| delete` | payees |
 | `payee-locations list \| get` | payee locations, of all payees or one |
 | `setup` | token, default plan and sync, step by step |
-| `setup edit` | one group of the settings of the sync |
+| `setup edit` | one group of the settings of the sync, or the limits of accounts |
 | `auth login \| status \| logout` | the access token |
 
 `transactions import` calls the import endpoint, which YNAB deprecated: it

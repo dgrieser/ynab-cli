@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/mittwald/cli-kit/cobrax"
+	"github.com/mittwald/cli-kit/notice"
 	"github.com/spf13/cobra"
 
 	"github.com/dgrieser/ynab-cli/internal/ynab"
@@ -13,9 +14,9 @@ func (a *app) accountsCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "accounts",
 		Aliases: []string{"account", "acc"},
-		Short:   "List, show and create accounts",
+		Short:   "List, show and create accounts, and keep their limits",
 	}
-	cmd.AddCommand(a.accountsListCommand(), a.accountsGetCommand(), a.accountsCreateCommand())
+	cmd.AddCommand(a.accountsListCommand(), a.accountsGetCommand(), a.accountsCreateCommand(), a.accountsLimitCommand())
 	return cmd
 }
 
@@ -41,11 +42,27 @@ func (a *app) accountsListCommand() *cobra.Command {
 				return err
 			}
 			return a.emit(res, func() error {
-				t := a.newTable(column{name: "name"}, column{name: "type"}, column{name: "budget"},
-					column{name: "balance", right: true, amount: true},
-					column{name: "cleared", right: true, amount: true},
-					column{name: "uncleared", right: true, amount: true},
-					column{name: "id"})
+				cfg, err := loadAppConfig()
+				if err != nil {
+					return err
+				}
+				amounts, err := cfg.limitAmounts()
+				if err != nil {
+					notice.Warnf("%v", err) // the accounts are shown without limits
+				}
+				found, _ := limitsOf(res.Accounts, amounts)
+				limits := map[string]accountLimit{}
+				for _, l := range found {
+					limits[l.AccountID] = l
+				}
+				cols := []column{{name: "name"}, {name: "type"}, {name: "budget"},
+					{name: "balance", right: true, amount: true},
+					{name: "cleared", right: true, amount: true},
+					{name: "uncleared", right: true, amount: true}}
+				if len(limits) > 0 {
+					cols = append(cols, column{name: "limit", right: true, amount: true}, column{name: "left", right: true, amount: true})
+				}
+				t := a.newTable(append(cols, column{name: "id"})...)
 				for _, acc := range res.Accounts {
 					if acc.Deleted || (acc.Closed && !all) {
 						continue
@@ -54,11 +71,16 @@ func (a *app) accountsListCommand() *cobra.Command {
 					if acc.Closed {
 						name += " (closed)"
 					}
-					t.Append(name, string(acc.Type), mark(acc.OnBudget, "on"),
+					row := []string{name, string(acc.Type), mark(acc.OnBudget, "on"),
 						amount(acc.BalanceFormatted, acc.Balance),
 						amount(acc.ClearedBalanceFormatted, acc.ClearedBalance),
-						amount(acc.UnclearedBalanceFormatted, acc.UnclearedBalance),
-						acc.ID)
+						amount(acc.UnclearedBalanceFormatted, acc.UnclearedBalance)}
+					if l, ok := limits[acc.ID]; ok {
+						row = append(row, ynab.FormatAmount(l.Limit, nil), ynab.FormatAmount(l.Left, nil))
+					} else if len(limits) > 0 {
+						row = append(row, "", "")
+					}
+					t.Append(append(row, acc.ID)...)
 				}
 				return t.Render()
 			})

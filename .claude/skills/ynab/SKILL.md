@@ -122,6 +122,13 @@ spent by a card, it raises the scheduled card payment of the statement it
 falls into (statement date from the payment's "Abrechnung DD.MM." memo)
 to what the card owes for that statement plus that spending. Find which
 categories are spent by which card from the last months' transactions.
+Limits are optional and YNAB does not know them: `$Y accounts limit` shows how
+far below 0 an account may go (overdraft, card limit) and what is left,
+`$Y accounts limit ACCOUNT AMOUNT` sets it, as told by the user. With a limit
+the forecast says what is left of it at the lowest balance, or from when it is
+exceeded. Without one, do not guess it. For a card, forecast the card itself:
+`--account CARD --spend CATEGORY`.
+
 Use this to answer "where will the account land" instead of writing
 placeholder transactions into the plan. Report: lowest balance and
 date, the big items, the next income, and whether and how long the

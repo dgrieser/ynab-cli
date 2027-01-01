@@ -37,6 +37,10 @@ Usage:
   forecast.py --account ACCOUNT [--until YYYY-MM-DD | --days N]
               [--spend CATEGORY[=ACCOUNT]]... [--plan ID] [--json]
 
+Where the account has a limit (ynab accounts limit: an overdraft or the limit
+of a card), it tells what is left of it at the lowest balance, or from when it
+is exceeded.
+
 Plan and token are found by ynabsetup.py, as for scripts/context.sh.
 """
 
@@ -61,6 +65,19 @@ DAYS = {"daily": 1, "weekly": 7, "everyOtherWeek": 14, "every4Weeks": 28}
 def ynab(cmd, *args):
     out = subprocess.run(cmd + list(args) + ["-o", "json"], check=True, capture_output=True, text=True).stdout
     return json.loads(out)
+
+
+def account_limit(cmd, account_id):
+    """How far below 0 the account may go, None where that is not set."""
+    try:
+        limits = ynab(cmd, "accounts", "limit")["limits"]
+    except subprocess.CalledProcessError as e:
+        print(f"warning: the limits cannot be read: {(e.stderr or '').strip()}", file=sys.stderr)
+        return None
+    for x in limits:
+        if x["account_id"] == account_id:
+            return x["limit"]
+    return None
 
 
 def month_day(year, month, day):
@@ -268,11 +285,22 @@ def main():
         if (i + 1 == len(rows) or rows[i + 1]["date"] != r["date"]) and bal < low[0]:
             low = (bal, r["date"])
 
+    limit = account_limit(ctx, acc["id"])
+    over = None
+    if limit is not None:
+        if acc["balance"] < -limit:
+            over = today.isoformat()  # even where an inflow of today ends it
+        else:
+            days = {r["date"]: r["balance"] for r in rows}  # the last of a day
+            over = next((d for d, b in days.items() if b < -limit), None)
+
     if a.json:
         json.dump({"account": acc["name"], "start_balance": acc["balance"], "until": end.isoformat(),
                    "notes": notes,
                    "rows": rows, "lowest_end_of_day": {"balance": low[0], "date": low[1]},
-                   "lowest_debits_first": {"balance": worst[0], "date": worst[1]}}, sys.stdout, indent=2)
+                   "lowest_debits_first": {"balance": worst[0], "date": worst[1]},
+                   "limit": limit, "left_at_lowest": None if limit is None else low[0] + limit,
+                   "over_limit_from": over}, sys.stdout, indent=2)
         print()
         return
     eur = lambda m: f"{m / 1000:>10.2f}"
@@ -285,6 +313,13 @@ def main():
         print("note: " + n)
     print(f"lowest end of day {eur(low[0]).strip()} on {low[1]}; debits first {eur(worst[0]).strip()} on {worst[1]}; "
           f"end {eur(bal).strip()}")
+    if limit is None:
+        print("no limit set for this account (ynab accounts limit ACCOUNT AMOUNT)")
+    elif over:
+        print(f"OVER THE LIMIT of {eur(limit).strip()} from {over}: by {eur(-low[0] - limit).strip()} on {low[1]}")
+    else:
+        print(f"limit {eur(limit).strip()}: {eur(low[0] + limit).strip()} left at the lowest end of day; "
+              f"{eur(worst[0] + limit).strip()} with debits first")
 
 
 def add_spending(ctx, specs, accounts, acc, sched, rows, today, end, notes):

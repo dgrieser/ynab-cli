@@ -433,6 +433,8 @@ func TestSetup(t *testing.T) {
 		"",  // reservations
 		"3", // first sync: skip
 		"n", // no timer
+		"y", // limits
+		"2500",
 	}, "\n") + "\n"
 	srv := newFakeServer(t, &fakeAPI{t: t})
 	t.Setenv(envBaseURL, srv+"/v1")
@@ -448,7 +450,8 @@ func TestSetup(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	cfg, err := loadAppConfig()
-	if err != nil || cfg.Plan != "eeeeeeee-0000-0000-0000-000000000001" || cfg.PlanName != "Household" {
+	if err != nil || cfg.Plan != "eeeeeeee-0000-0000-0000-000000000001" || cfg.PlanName != "Household" ||
+		cfg.Limits[checkingID] != "2500.00" {
 		t.Errorf("config = %+v, %v\n%s", cfg, err, out.String())
 	}
 	s, err := loadSyncSettings(syncPath, true)
@@ -501,6 +504,7 @@ func TestSetupFirstLogin(t *testing.T) {
 		"", "", "",  // sync matches, no approval, no finer settings
 		"", "", "", "", "", "", "", "", "", // the groups as they are
 		"3", "n", // first sync: skip, no timer
+		"", // no limits
 	}, "\n") + "\n"
 	t.Setenv(envBaseURL, newFakeServer(t, &fakeAPI{t: t})+"/v1")
 	t.Setenv(envToken, "test-token")
