@@ -822,7 +822,11 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 				tx.Amount = new(adj.Amount)
 			}
 			if memo := m.ReservedMemo; isReserved(adj.Tx, memo) {
-				tx.Memo = ynab.Value(strings.TrimPrefix(str(adj.Tx.Memo), memo))
+				tx.Memo = ynab.Value(strings.TrimPrefix(str(adj.Tx.Memo), memo)) // the bank's text already
+			} else if o.Memo.Purpose {
+				if with := memoWithPurpose(str(adj.Tx.Memo), fresh[adj.Booking]); with != str(adj.Tx.Memo) {
+					tx.Memo = ynab.Value(with)
+				}
 			}
 			body = append(body, tx)
 		}
@@ -882,6 +886,11 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 			s := d.s
 			tx.PayeeID, tx.PayeeName = ynab.FromPtr(s.PayeeID), ynab.Nullable[string]{}
 			tx.CategoryID, tx.Memo, tx.FlagColor = ynab.FromPtr(s.CategoryID), ynab.FromPtr(s.Memo), ynab.FromPtr(s.FlagColor)
+			if o.Memo.Purpose {
+				if with := memoWithPurpose(str(s.Memo), fresh[i]); with != str(s.Memo) {
+					tx.Memo = ynab.Value(with)
+				}
+			}
 			if d.inbound {
 				// the other side of the transfer the schedule pays
 				tx.PayeeID, tx.CategoryID = ynab.Value(r.transferPayee(s.AccountID)), ynab.Nullable[string]{}

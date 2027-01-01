@@ -323,6 +323,7 @@ memo:
   references: true      # a reference in the memo picks out bookings that hold it
   reference_length: 6   # letters and digits, with a digit in it
   tolerance: 50         # percent a pair picked out by "match:" may be off
+  purpose: true         # once booked, a planned memo is followed by the bank's purpose
 planned:
   adjust: true          # planned transactions take the amount the bank booked
   tolerance: 30         # percent, for a transaction of the same payee

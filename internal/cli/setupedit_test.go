@@ -50,11 +50,11 @@ func TestSetupEdit(t *testing.T) {
 		t.Errorf("backup: %q, %v", old, err)
 	}
 	// the group named; Enter keeps what is set
-	got, out, err = editSetup(t, config, "\n\n\n\n\n\n", "bills")
+	got, out, err = editSetup(t, config, "\n\n\n\n\n\n\n", "bills")
 	if err != nil || got != config || !strings.Contains(out, "Nothing changed.") {
 		t.Errorf("unchanged: %v\n%s\n%s", err, got, out)
 	}
-	got, out, err = editSetup(t, config, "9\n\n\n\n\n\n", "bills", "--dry-run")
+	got, out, err = editSetup(t, config, "9\n\n\n\n\n\n\n", "bills", "--dry-run")
 	if err != nil || got != config || !strings.Contains(out, "match_days: 9") {
 		t.Errorf("dry run: %v\n%s\n%s", err, got, out)
 	}
@@ -81,7 +81,7 @@ func TestSetupEdit(t *testing.T) {
 	}
 	// One account by mode rules under mode plain has settings to edit.
 	const mixed = "mode: plain\naccounts:\n  Checking:\n    mode: rules\n"
-	got, out, err = editSetup(t, mixed, "9\n\n\n\n\n\n", "bills")
+	got, out, err = editSetup(t, mixed, "9\n\n\n\n\n\n\n", "bills")
 	if err != nil || !strings.Contains(got, "match_days: 9") || !strings.Contains(got, "mode: plain") || !strings.Contains(got, "mode: rules") {
 		t.Errorf("mixed modes: %v\n%s\n%s", err, got, out)
 	}

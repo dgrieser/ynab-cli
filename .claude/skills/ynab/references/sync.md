@@ -94,6 +94,8 @@ Bookings go in without import id; YNAB's own matching is not used.
    and digits incl. a digit, e.g. contract number) in both memos matches
    too (`memo.references`, `memo.reference_length`). It is an additional
    way to match, not an exclusive tie.
+   Once booked, a planned transaction keeps its memo, followed by "; " and
+   the purpose the bank gives (`memo.purpose`).
 7. **Estimates**: open outflow (not a transfer) with one of
    `estimates.memo_words` in the memo, or flagged `estimates.flag`
    ("" = flags do not count). Only bookings entered new, entered from a schedule, or booking

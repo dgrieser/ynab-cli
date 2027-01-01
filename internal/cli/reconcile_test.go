@@ -994,3 +994,24 @@ func TestShopOf(t *testing.T) {
 		t.Errorf("no services: shop %q", got)
 	}
 }
+
+func TestMemoWithPurpose(t *testing.T) {
+	long := strings.Repeat("ä", maxMemo)
+	for _, c := range []struct{ memo, purpose, want string }{
+		{"Strom", "Abschlag 4711", "Strom; Abschlag 4711"},
+		{"", "Abschlag 4711", "Abschlag 4711"},
+		{"Strom", "", "Strom"},
+		{"Strom; abschlag 4711", "Abschlag 4711", "Strom; abschlag 4711"},
+		{long, "Abschlag", long},
+		{"Strom", long, "Strom; " + strings.Repeat("ä", maxMemo-7)},
+	} {
+		if got := memoWithPurpose(c.memo, ynab.SaveTransaction{Memo: ynab.Value(c.purpose)}); got != c.want {
+			t.Errorf("%q with %q = %q", c.memo, c.purpose, got)
+		}
+	}
+	// What follows the memo key still ends where it did.
+	memo := memoWithPurpose("match: aral", ynab.SaveTransaction{Memo: ynab.Value("Tanken")})
+	if m := defaultSyncSettings().rules(); !m.memoKeyMatches(memo, "ARAL 12") {
+		t.Errorf("%q matches no more", memo)
+	}
+}

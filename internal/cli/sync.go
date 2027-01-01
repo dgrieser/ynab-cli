@@ -127,6 +127,8 @@ bank booked:
                          "match: REGEX" (memo.key) for the bank name and memo
                          of the booking, or a reference such as a customer
                          number that both memos hold (memo.references).
+                         Once booked, the purpose the bank gives follows
+                         the planned memo, after a ";" (memo.purpose).
   Estimates              An outflow flagged estimates.flag, or with one of
                          estimates.memo_words in its memo, stands for
                          spending still to come until the next card statement

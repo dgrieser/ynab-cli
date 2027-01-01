@@ -955,3 +955,47 @@ func TestSyncPayPalShop(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncPurpose: a planned transaction keeps its memo once booked, followed
+// by the purpose of the bank, whether it is open or comes from a schedule.
+func TestSyncPurpose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bookings.json")
+	data := `{"since":"2026-11-20","until":"2026-12-05","accounts":[
+		{"id":"DE00","kind":"giro","name":"Giro","ynab_account":"checking","bookings":[
+			{"date":"2026-12-02","amount":-50000,"payee":"Stadtwerke","memo":"Abschlag 4711"}]}]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, scheduled := range []bool{false, true} {
+		for _, purpose := range []bool{true, false} {
+			t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\nmemo:\n  purpose: "+strconv.FormatBool(purpose)+"\n"))
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			api := &fakeAPI{t: t, extra: func(method, path string) (string, bool) {
+				common := `"amount":-50000,"account_id":"` + checkingID + `","payee_id":"p","payee_name":"Stadtwerke","category_id":"` + rentID + `","memo":"Strom","subtransactions":[]}`
+				switch {
+				case method == "GET" && strings.HasSuffix(path, "/accounts/"+checkingID+"/transactions"):
+					if scheduled {
+						return `{"transactions":[],"server_knowledge":1}`, true
+					}
+					return `{"transactions":[{"id":"open","date":"2026-12-01","cleared":"uncleared",` + common + `],"server_knowledge":1}`, true
+				case method == "GET" && strings.HasSuffix(path, "/scheduled_transactions"):
+					if !scheduled {
+						return `{"scheduled_transactions":[],"server_knowledge":1}`, true
+					}
+					return `{"scheduled_transactions":[{"id":"sched","date_first":"2026-12-03","date_next":"2026-12-03","frequency":"monthly",` + common + `],"server_knowledge":1}`, true
+				}
+				return "", false
+			}}
+			out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
+			if !errors.Is(err, ynab.ErrDryRun) {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			if got := strings.Contains(out, `"memo": "Strom; Abschlag 4711"`); got != purpose {
+				t.Errorf("scheduled %v, purpose %v: added %v\n%s", scheduled, purpose, got, out)
+			}
+			if strings.Contains(out, `"memo": "Abschlag 4711"`) {
+				t.Errorf("scheduled %v, purpose %v: entered as new\n%s", scheduled, purpose, out)
+			}
+		}
+	}
+}

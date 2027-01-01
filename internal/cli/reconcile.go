@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/dgrieser/ynab-cli/internal/bankcsv"
 	"github.com/dgrieser/ynab-cli/internal/ynab"
 )
 
@@ -229,6 +230,26 @@ func (m matchRules) samePayee(e ynab.TransactionDetail, names []string, text str
 func bookingText(names []string, b ynab.SaveTransaction) string {
 	memo, _ := b.Memo.Get()
 	return strings.Join(names, " ") + " " + memo
+}
+
+// memoWithPurpose is the memo of a planned transaction with the purpose of
+// the booking b it stands for after it, unless it holds that already. The ";"
+// ends what follows MemoKey. The purpose is cut where both are too long.
+func memoWithPurpose(memo string, b ynab.SaveTransaction) string {
+	purpose, _ := b.Memo.Get()
+	purpose = strings.TrimSpace(purpose)
+	switch {
+	case purpose == "" || strings.Contains(strings.ToLower(memo), strings.ToLower(purpose)):
+		return memo
+	case strings.TrimSpace(memo) == "":
+		return purpose
+	}
+	const sep = "; "
+	room := maxMemo - len([]rune(memo+sep))
+	if room <= 0 {
+		return memo
+	}
+	return memo + sep + bankcsv.Truncate(purpose, room)
 }
 
 // memoMatches tells whether the memo of a planned transaction picks out a

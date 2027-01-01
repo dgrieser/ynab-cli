@@ -125,6 +125,9 @@ type memoSettings struct {
 	// whose Key picks out a booking may be from it, where that is more than
 	// planned.tolerance or planned.payment_tolerance allow.
 	Tolerance int `yaml:"tolerance"`
+	// Purpose adds the purpose the bank gives to the memo of a planned
+	// transaction once it is booked. Bookings nobody planned always have it.
+	Purpose bool `yaml:"purpose"`
 }
 
 type plannedSettings struct {
@@ -224,7 +227,7 @@ func defaultSyncSettings() syncSettings {
 		LookBackDays: 45,
 		Payees:       payeeSettings{MinWordLength: 3, LearnAliases: true},
 		Categories:   categorySettings{MaxFactor: 3, RefundFactor: 1},
-		Memo:         memoSettings{Key: "match:", References: true, ReferenceLength: 6, Tolerance: 50},
+		Memo:         memoSettings{Key: "match:", References: true, ReferenceLength: 6, Tolerance: 50, Purpose: true},
 		Planned:      plannedSettings{Adjust: true, Tolerance: 30, PaymentTolerance: 50, ExactDays: 10},
 		Estimates: estimateSettings{Enabled: true, Flag: "orange",
 			MemoWords: []string{"schätzung", "schaetzung", "platzhalter", "estimate"},

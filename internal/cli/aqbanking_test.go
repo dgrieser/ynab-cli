@@ -420,6 +420,7 @@ func TestSetup(t *testing.T) {
 		"3",                         // days early or late
 		"",                          // correct the amount
 		"",                          // percent off the plan
+		"n",                         // no purpose in planned memos
 		"",                          // exact days
 		"-",                         // no memo key
 		"",                          // PayPal by the shop
@@ -454,7 +455,7 @@ func TestSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s.Approved || s.MatchDays != 3 || s.Memo.Key != "" || s.Estimates.Enabled || s.Aqbanking.Command != cli ||
+	if !s.Approved || s.MatchDays != 3 || s.Memo.Key != "" || s.Memo.Purpose || s.Estimates.Enabled || s.Aqbanking.Command != cli ||
 		len(s.Aqbanking.Accounts) != 1 || s.Aqbanking.Accounts["DE00"] != "Checking" ||
 		!slices.Equal(s.Payees.Services, []paymentService{paypalService, {BankName: "^klarna", Shop: "Purchase at (.+)"}}) ||
 		s.Categories != (categorySettings{MaxFactor: 5, RefundFactor: 1}) {
@@ -498,7 +499,7 @@ func TestSetupFirstLogin(t *testing.T) {
 		"y",         // set preferCamtDownload, which does not help here
 		"3",         // card to none
 		"", "", "",  // sync matches, no approval, no finer settings
-		"", "", "", "", "", "", "", "", // the groups as they are
+		"", "", "", "", "", "", "", "", "", // the groups as they are
 		"3", "n", // first sync: skip, no timer
 	}, "\n") + "\n"
 	t.Setenv(envBaseURL, newFakeServer(t, &fakeAPI{t: t})+"/v1")

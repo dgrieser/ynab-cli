@@ -702,6 +702,10 @@ func (s *setup) askBills(cfg *syncSettings) error {
 			return err
 		}
 	}
+	s.hint(`Example: "Strom" becomes "Strom; Abschlag Januar Vertrag 4711" once the bank books it.`)
+	if cfg.Memo.Purpose, err = s.q.Confirm("Add the bank's text (Verwendungszweck) to the memo of a planned bill once it is booked?", cfg.Memo.Purpose); err != nil {
+		return err
+	}
 	if !s.finer {
 		return nil
 	}
