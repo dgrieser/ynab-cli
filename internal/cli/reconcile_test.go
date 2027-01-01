@@ -962,9 +962,12 @@ func TestSyncReview(t *testing.T) {
 	}
 }
 
-// TestPayPalMerchant: a PayPal booking goes by the shop it names, and
-// PayPal's name stands for no payee of an earlier booking.
-func TestPayPalMerchant(t *testing.T) {
+// TestShopOf: a booking of a payment service goes by the shop it names, and
+// the name of the service stands for no payee of an earlier booking.
+func TestShopOf(t *testing.T) {
+	s := defaultSyncSettings()
+	s.Payees.Services = []paymentService{paypalService}
+	rules := s.rules()
 	const bank = "PayPal (Europe) S.a r.l. et Cie, S. C.A."
 	for _, c := range []struct{ name, memo, want string }{
 		{bank, "1055314107136 . Nintendo, Ihr Einkauf bei Nintendo", "Nintendo"},
@@ -972,18 +975,22 @@ func TestPayPalMerchant(t *testing.T) {
 		{"PAYPAL", "INSTANT TRANSFER", ""},
 		{"Nintendo", "Ihr Einkauf bei Nintendo", ""},
 	} {
-		if got := paypalMerchant(c.name, c.memo); got != c.want {
-			t.Errorf("paypalMerchant(%q, %q) = %q, want %q", c.name, c.memo, got, c.want)
+		if got := rules.shopOf(c.name, c.memo); got != c.want {
+			t.Errorf("shopOf(%q, %q) = %q, want %q", c.name, c.memo, got, c.want)
 		}
 	}
 	held := func(payee, name string) ynab.TransactionDetail {
 		return ynab.TransactionDetail{PayeeName: new(payee), ImportPayeeNameOriginal: new(name)}
 	}
 	existing := []ynab.TransactionDetail{held("HP Ink", bank), held("HP Ink", "HP Deutschland GmbH")}
-	if got := strings.Join(testRules.aliases(existing, bank), ","); got != bank {
+	if got := strings.Join(rules.aliases(existing, bank), ","); got != bank {
 		t.Errorf("PayPal learned %s", got)
 	}
-	if got := strings.Join(testRules.aliases(existing, "HP Deutschland GmbH"), ","); got != "HP Deutschland GmbH,HP Ink" {
+	if got := strings.Join(rules.aliases(existing, "HP Deutschland GmbH"), ","); got != "HP Deutschland GmbH,HP Ink" {
 		t.Errorf("the shop learned %s", got)
+	}
+	// Without services, none is known.
+	if got := testRules.shopOf(bank, "Ihr Einkauf bei Nintendo"); got != "" {
+		t.Errorf("no services: shop %q", got)
 	}
 }

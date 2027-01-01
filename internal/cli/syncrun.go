@@ -254,8 +254,8 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	for _, b := range fa.Bookings {
 		if b.Reserved {
 			if o.Reservations.Enabled {
-				if shop := paypalMerchant(b.Payee, b.Memo); shop != "" {
-					// an alias of the shop goes before one of PayPal's name
+				if shop := m.shopOf(b.Payee, b.Memo); shop != "" {
+					// an alias of the shop goes before one of the service
 					if aliasFor(rules, shop) != "" || aliasFor(rules, b.Payee) == "" {
 						b.Payee = shop
 					}
@@ -269,13 +269,13 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	fa.Bookings = bookings
 	all := importTransactions(r.prefix, acc.ID, [][]bankcsv.Booking{fa.Bookings}, r.from, o.Approved, r.payees)
 	// The bank name of each booking, by import id; payees.aliases give
-	// some of them the payee to import them to. A purchase paid with PayPal
-	// goes by the shop; paidBy keeps the name the bank gave it.
+	// some of them the payee to import them to. A purchase paid by a
+	// payment service goes by the shop; paidBy keeps the name the bank gave it.
 	bankName, paidBy := map[string]string{}, map[string]string{}
 	for i, id := range importIDs(r.prefix, fa.Bookings) {
 		b := fa.Bookings[i]
 		bankName[id] = b.Payee
-		if shop := paypalMerchant(b.Payee, b.Memo); shop != "" {
+		if shop := m.shopOf(b.Payee, b.Memo); shop != "" {
 			bankName[id], paidBy[id] = shop, b.Payee
 		}
 	}
@@ -507,8 +507,8 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 	// What each new booking is: an open transaction booked, a scheduled one
 	// due, or new.
 	names := make([][]string, len(fresh))
-	// Those a planned transaction may go by: an installment paid to PayPal
-	// may be planned as such, whatever shop the bank names.
+	// Those a planned transaction may go by: an installment paid to a
+	// payment service may be planned as such, whatever shop the bank names.
 	planNames := make([][]string, len(fresh))
 	for i, tx := range fresh {
 		imp, _ := tx.ImportID.Get()
@@ -516,6 +516,16 @@ func (r *syncRun) syncAccount(fa fetchedAccount) ([]ynab.TransactionDetail, erro
 		planNames[i] = names[i]
 		if n := paidBy[imp]; n != "" {
 			planNames[i] = append(slices.Clone(names[i]), n)
+		}
+	}
+	if o.Payees.Services == nil {
+		paypal, _ := paypalService.rule()
+		for _, tx := range fresh {
+			memo, _ := tx.Memo.Get()
+			if paypal.bankName.MatchString(bankName[importID(tx)]) && paypal.shop.MatchString(memo) {
+				notice.Infof("%s: PayPal bookings go by PayPal, not by the shop; 'ynab setup edit shops' changes that, or keeps it", acc.Name)
+				break
+			}
 		}
 	}
 	var adjustments []adjustment
@@ -1471,15 +1481,11 @@ func withPayee(tx ynab.SaveTransaction, name string, payees []ynab.Payee) ynab.S
 	return tx
 }
 
-// categoryFactor is how many times the largest amount of a payee in a
-// category a new one may be to go into that category too.
-const categoryFactor = 3
-
 // lastCategory is the category of the latest transaction of a payee by one
 // of names: the one YNAB gives a new transaction of it. "" where none has one.
 // It is "" and tooFar true where amount says it is something else: more than
-// categoryFactor times the largest of the payee in that category, or, the
-// other way round (a refund), more than the largest.
+// MaxFactor times the largest of the payee in that category, or, the other
+// way round (a refund), more than RefundFactor times; 0 lets any amount pass.
 func (m matchRules) lastCategory(names []string, amount int64, existing []ynab.TransactionDetail) (cat string, tooFar bool) {
 	date := ""
 	var same []ynab.TransactionDetail
@@ -1499,11 +1505,11 @@ func (m matchRules) lastCategory(names []string, amount int64, existing []ynab.T
 		if *e.CategoryID != cat {
 			continue
 		}
-		limit := abs(e.Amount)
+		factor := m.RefundFactor
 		if (e.Amount < 0) == (amount < 0) {
-			limit *= categoryFactor
+			factor = m.MaxFactor
 		}
-		if abs(amount) <= limit {
+		if factor == 0 || abs(amount) <= abs(e.Amount)*int64(factor) {
 			return cat, false
 		}
 	}

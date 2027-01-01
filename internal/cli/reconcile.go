@@ -304,23 +304,25 @@ func bankParty(name string) string {
 	return name
 }
 
-// paypalPurchase finds the shop in the purpose of a PayPal booking, as in
-// "1055314107136 . Nintendo, Ihr Einkauf bei Nintendo".
-var paypalPurchase = regexp.MustCompile(`(?i)\bIhr\s+Einkauf\s+bei\s+(\S.*)`)
-
-// isPayPal tells whether a bank name is PayPal's, which stands for any shop.
-func isPayPal(name string) bool {
-	ws := words(name)
-	return len(ws) > 0 && ws[0] == "paypal"
+// serviceOf is the payment service of payees.services that has the bank
+// name; nil for none. Its name stands for any shop.
+func (m matchRules) serviceOf(name string) *serviceRule {
+	for i, sv := range m.Services {
+		if sv.bankName.MatchString(name) {
+			return &m.Services[i]
+		}
+	}
+	return nil
 }
 
-// paypalMerchant is the shop a PayPal booking of that bank name and memo
-// paid; "" where it is none of PayPal or names no shop.
-func paypalMerchant(name, memo string) string {
-	if !isPayPal(name) {
+// shopOf is the shop a booking of that bank name and memo paid by a payment
+// service; "" where it is of none, or its memo names no shop.
+func (m matchRules) shopOf(name, memo string) string {
+	sv := m.serviceOf(name)
+	if sv == nil {
 		return ""
 	}
-	if g := paypalPurchase.FindStringSubmatch(memo); g != nil && len(words(g[1])) > 0 {
+	if g := sv.shop.FindStringSubmatch(memo); g != nil && len(words(g[1])) > 0 {
 		return strings.TrimSpace(g[1])
 	}
 	return ""
@@ -328,8 +330,8 @@ func paypalMerchant(name, memo string) string {
 
 // aliases returns the names a booking's payee goes by: those given, and
 // with LearnAliases the YNAB payees of earlier imports that had the same
-// bank name as the first, the purpose in it left out. PayPal's name teaches
-// none: the next booking may be of another shop.
+// bank name as the first, the purpose in it left out. The name of a
+// payment service teaches none: the next booking may be of another shop.
 func (m matchRules) aliases(existing []ynab.TransactionDetail, names ...string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -343,7 +345,7 @@ func (m matchRules) aliases(existing []ynab.TransactionDetail, names ...string) 
 		return out
 	}
 	name := bankParty(names[0])
-	if isPayPal(name) {
+	if m.serviceOf(name) != nil {
 		return out
 	}
 	for _, e := range existing {

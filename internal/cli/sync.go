@@ -101,8 +101,10 @@ mode rules.
           planned.payment_tolerance), as the other side of the transfer. A
           copy YNAB entered of an occurrence entered so goes again. The rest
           is entered in the category of the payee's latest transaction, or
-          without one where the amount is more than 3 times the largest of
-          the payee in that category (a refund: more than the largest).
+          without one where the amount is more than categories.max_factor
+          times the largest of the payee in that category (a refund:
+          categories.refund_factor times). A booking of a payment service in
+          payees.services, such as PayPal, is of the shop its purpose names.
           The bookings are cleared, and left for review unless approved.
 
 A card purchase the bank has only reserved ("Vorgemerkt") is entered, by

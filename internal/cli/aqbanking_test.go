@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -407,21 +408,28 @@ func TestSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	answers := strings.Join([]string{
-		"1", // plan: Household
-		"y", // set up the sync
-		"1", // the login known
-		"n", // do not fetch again
-		"1", // Giro goes to Checking
-		"3", // the card to none
-		"1", // mode rules
-		"y", // approve
-		"",  // adjust planned
-		"",  // reservations
+		"1",                         // plan: Household
+		"y",                         // set up the sync
+		"1",                         // the login known
+		"n",                         // do not fetch again
+		"1",                         // Giro goes to Checking
+		"3",                         // the card to none
+		"1",                         // sync matches
+		"y",                         // approve
+		"y",                         // the finer settings
+		"3",                         // days early or late
+		"",                          // correct the amount
+		"",                          // percent off the plan
+		"",                          // exact days
+		"-",                         // no memo key
+		"",                          // PayPal by the shop
+		"^klarna", "Purchase at .+", // a service whose shop has no group
+		"^klarna", "Purchase at (.+)", // again
+		"-", // no other service
+		"5", // times the highest amount
+		"",  // refunds
 		"n", // no estimates
-		"3", // match days
-		"",  // exact days
-		"",  // tolerance
-		"-", // no memo key
+		"",  // reservations
 		"3", // first sync: skip
 		"n", // no timer
 	}, "\n") + "\n"
@@ -447,7 +455,9 @@ func TestSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !s.Approved || s.MatchDays != 3 || s.Memo.Key != "" || s.Estimates.Enabled || s.Aqbanking.Command != cli ||
-		len(s.Aqbanking.Accounts) != 1 || s.Aqbanking.Accounts["DE00"] != "Checking" {
+		len(s.Aqbanking.Accounts) != 1 || s.Aqbanking.Accounts["DE00"] != "Checking" ||
+		!slices.Equal(s.Payees.Services, []paymentService{paypalService, {BankName: "^klarna", Shop: "Purchase at (.+)"}}) ||
+		s.Categories != (categorySettings{MaxFactor: 5, RefundFactor: 1}) {
 		t.Errorf("sync settings = %+v\n%s", s, out.String())
 	}
 	if _, err := os.Stat(syncPath + ".bak"); err != nil {
@@ -471,23 +481,24 @@ func TestSetupFirstLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	answers := strings.Join([]string{
-		"2",                                         // plan: none
-		"y",                                         // set up the sync
-		"",                                          // bank code: Postbank
-		"",                                          // server: Postbank
-		"maxmuster",                                 // Postbank ID
-		"",                                          // customer id: the same
-		"y",                                         // run adduser
-		"y",                                         // run getsysid
-		"1",                                         // TAN method BestSign, selected already
-		"Pixel 8",                                   // TAN medium
-		"y",                                         // run setTanMediumId
-		"y",                                         // run getaccounts
-		"n",                                         // skip getaccsepa
-		"1",                                         // giro to Checking, which AqBanking fetches no bookings of
-		"y",                                         // set preferCamtDownload, which does not help here
-		"3",                                         // card to none
-		"", "", "", "", "", "", "", "", "-", "", "", // matching as it is
+		"2",         // plan: none
+		"y",         // set up the sync
+		"",          // bank code: Postbank
+		"",          // server: Postbank
+		"maxmuster", // Postbank ID
+		"",          // customer id: the same
+		"y",         // run adduser
+		"y",         // run getsysid
+		"1",         // TAN method BestSign, selected already
+		"Pixel 8",   // TAN medium
+		"y",         // run setTanMediumId
+		"y",         // run getaccounts
+		"n",         // skip getaccsepa
+		"1",         // giro to Checking, which AqBanking fetches no bookings of
+		"y",         // set preferCamtDownload, which does not help here
+		"3",         // card to none
+		"", "", "",  // sync matches, no approval, no finer settings
+		"", "", "", "", "", "", "", "", // the groups as they are
 		"3", "n", // first sync: skip, no timer
 	}, "\n") + "\n"
 	t.Setenv(envBaseURL, newFakeServer(t, &fakeAPI{t: t})+"/v1")

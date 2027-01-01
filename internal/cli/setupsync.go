@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ func (s *setup) stepSync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.fresh = len(cfg.Aqbanking.Accounts) == 0 && cfg.Fetcher == fetcherAqbanking
 	if cfg.Fetcher != fetcherAqbanking {
 		s.say("sync.yaml uses the fetcher %q; this sets it to aqbanking.", cfg.Fetcher)
 		cfg.Fetcher = fetcherAqbanking
@@ -490,6 +492,7 @@ func (s *setup) tanMedium(ctx context.Context, q *aqbanking, u *aqUser) error {
 // a card.
 type syncedAccount struct {
 	name string
+	id   string
 	card bool
 }
 
@@ -566,7 +569,7 @@ func (s *setup) mapAccounts(ctx context.Context, q *aqbanking, cfg *syncSettings
 			}
 		}
 		if !found {
-			synced = append(synced, syncedAccount{name: a.Name, card: acc.Kind() == "card"})
+			synced = append(synced, syncedAccount{name: a.Name, id: a.ID, card: acc.Kind() == "card"})
 		}
 		if a.DirectImportLinked {
 			s.say("YNAB links %s to the bank. Unlink it in YNAB (account settings, Unlink),", a.Name)
@@ -595,32 +598,69 @@ func (s *setup) offersBookings(ctx context.Context, q *aqbanking, acc aqAccount)
 	return q.fetchesTransactions(ctx, acc)
 }
 
-// matching asks how bookings are matched to what is planned: for all
-// accounts, but the statements of each card.
+// matching asks how bookings are matched to what is planned, one group of
+// settings after another.
 func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 	s.section("3d. Matching")
-	s.hint("Enter keeps the value shown. 'ynab transactions sync --help' explains all settings.")
+	s.hint("Enter keeps the value shown. 'ynab setup edit' changes one group of these settings later.")
+	s.synced = synced
+	if err := s.askMode(cfg); err != nil || cfg.Mode == modePlain {
+		return err
+	}
+	var err error
+	if s.finer, err = s.q.Confirm("Go through the finer settings too? Their values suit most plans", false); err != nil {
+		return err
+	}
+	for _, g := range settingGroups[1:] {
+		s.say("")
+		s.say("%s %s", badge(s.w, g.name), g.about)
+		if err := g.ask(s, cfg); err != nil {
+			return err
+		}
+	}
+	return cfg.check()
+}
+
+// settingGroup is a group of settings asked together.
+type settingGroup struct {
+	name, about string
+	ask         func(*setup, *syncSettings) error
+}
+
+// settingGroups are the groups, the mode first: without mode rules there
+// are no others.
+var settingGroups = []settingGroup{
+	{"matching", "who matches bookings to your plan, and who approves them", (*setup).askMode},
+	{"bills", "how much bills may differ from what you planned", (*setup).askBills},
+	{"shops", "the names of shops, and the category of their bookings", (*setup).askShops},
+	{"estimates", "rough amounts that go down as you spend", (*setup).askEstimates},
+	{"cards", "reserved purchases, statements and payments of credit cards", (*setup).askCards},
+}
+
+// askMode asks who matches the bookings, and whether they are approved.
+func (s *setup) askMode(cfg *syncSettings) error {
 	modes := []string{
-		"rules: sync matches bookings itself, to planned and scheduled transactions and reservations, by the rules asked next",
-		"plain: bookings go in as from a file; YNAB matches them and applies its rename rules, sync does nothing else",
+		"sync: finds the planned transaction of each booking, also where amount or date differ a little",
+		"YNAB: gets the bookings as from a file and matches only equal amounts",
 	}
 	initial := 0
 	if cfg.Mode == modePlain {
 		initial = 1
 	}
-	i, err := s.q.Choose("How should sync enter the bookings?", modes, initial)
+	i, err := s.q.Choose("Who should match bank bookings to what you planned?", modes, initial)
 	if err != nil {
 		return err
 	}
+	if cfg.Approved, err = s.q.Confirm("Approve new bookings right away (no: you review them in YNAB)?", cfg.Approved); err != nil {
+		return err
+	}
 	if i == 1 {
-		if cfg.Approved, err = s.q.Confirm("Approve imported bookings right away (else they wait for review)?", cfg.Approved); err != nil {
-			return err
-		}
 		// The settings of mode rules go back to their defaults: mode plain
 		// takes none of them.
 		def := defaultSyncSettings()
 		cfg.Mode = modePlain
 		cfg.MatchDays, cfg.LookBackDays, cfg.Payees, cfg.Memo = def.MatchDays, def.LookBackDays, def.Payees, def.Memo
+		cfg.Categories = def.Categories
 		cfg.Planned, cfg.Estimates, cfg.Cards, cfg.Reservations = def.Planned, def.Estimates, def.Cards, def.Reservations
 		// An account with settings of mode rules keeps going by them.
 		for name, sec := range cfg.Accounts {
@@ -639,33 +679,38 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 		return cfg.check()
 	}
 	cfg.Mode = modeRules
-	s.hint("Space switches; a booked planned transaction takes, e.g., -52.30 booked on 05.12. for -50.00 planned on 03.12.")
-	on, err := s.q.Switches("What should sync do?", []string{
-		"Approve bookings right away (else they wait for review)",
-		"Planned transactions take the amount and date the bank booked",
-		"Enter what the bank only reserved, uncleared",
-		"Bookings use up estimates (outflows marked as such)",
-	}, []bool{cfg.Approved, cfg.Planned.Adjust, cfg.Reservations.Enabled, cfg.Estimates.Enabled})
-	if err != nil {
+	return nil
+}
+
+// askBills asks how far a booking may be off the planned transaction it
+// stands for.
+func (s *setup) askBills(cfg *syncSettings) error {
+	days, pct := suggestPlanned(s.histories())
+	offer := s.suggest(days, cfg.MatchDays)
+	s.hint("Example: 7 lets Netflix planned on 03.12. be the Netflix booking of 09.12.")
+	var err error
+	if cfg.MatchDays, err = s.askInt("How many days early or late may a bill be booked?", offer, 0); err != nil {
 		return err
 	}
-	cfg.Approved, cfg.Planned.Adjust, cfg.Reservations.Enabled, cfg.Estimates.Enabled = on[0], on[1], on[2], on[3]
-	s.hint("Example: 7 lets Netflix planned on 03.12. take the Netflix booking of 09.12.")
-	if cfg.MatchDays, err = s.askInt("Days a booking and the planned transaction it stands for may be apart", cfg.MatchDays, 0); err != nil {
-		return err
-	}
-	s.hint("Example: 10 lets an open -49.99 to Amazon on 01.12. take a booking of -49.99 to AMZN Mktp on 10.12.")
-	if cfg.Planned.ExactDays, err = s.askInt("Days a booking and an open transaction of its amount, any payee, may be apart", cfg.Planned.ExactDays, 0); err != nil {
+	if cfg.Planned.Adjust, err = s.q.Confirm("Correct a planned transaction when the bank books another amount?", cfg.Planned.Adjust); err != nil {
 		return err
 	}
 	if cfg.Planned.Adjust {
-		s.hint("Example: 30 lets a planned -100.00 to Stadtwerke take a Stadtwerke booking from -70.00 to -130.00.")
-		if cfg.Planned.Tolerance, err = s.askInt("Percent the booked amount may differ from the planned one", cfg.Planned.Tolerance, 0); err != nil {
+		offer := s.suggest(pct, cfg.Planned.Tolerance)
+		s.hint("Example: 30 lets a bill planned at 100.00 be booked at 70.00 to 130.00.")
+		if cfg.Planned.Tolerance, err = s.askInt("How many percent may a bill differ from what you planned?", offer, 0); err != nil {
 			return err
 		}
 	}
+	if !s.finer {
+		return nil
+	}
+	s.hint("Example: 10 lets -49.99 to Amazon on 01.12. be a booking of -49.99 to AMZN Mktp on 10.12.")
+	if cfg.Planned.ExactDays, err = s.askInt("How many days apart may a booking of exactly the planned amount be, whatever its payee?", cfg.Planned.ExactDays, 0); err != nil {
+		return err
+	}
 	s.hint(`Example: a planned -60.00 "Fuel" with the memo "match: Aral|Shell" takes the bookings of Aral or Shell.`)
-	key, err := s.q.Ask(`Memo key that picks out bookings, as in "match: Aral|Shell" ("-" for none)`, orDash(cfg.Memo.Key))
+	key, err := s.q.Ask(`Which word in a memo tells sync what bank name to look for ("-" for none)?`, orDash(cfg.Memo.Key))
 	if err != nil {
 		return err
 	}
@@ -673,62 +718,110 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 		cfg.Memo.Key = ""
 	}
 	if cfg.Memo.Key != "" {
-		s.hint(`Example: 50 lets that -60.00 "match: Aral|Shell" take bookings from -30.00 to -90.00.`)
-		if cfg.Memo.Tolerance, err = s.askInt("Percent the amount may differ for a booking the memo key picks out", cfg.Memo.Tolerance, 0); err != nil {
+		s.hint(`Example: 50 lets that -60.00 "match: Aral|Shell" be booked at -30.00 to -90.00.`)
+		if cfg.Memo.Tolerance, err = s.askInt("How many percent may the amount differ then?", cfg.Memo.Tolerance, 0); err != nil {
 			return err
 		}
 	}
-	if cfg.Estimates.Enabled {
-		colors := []string{"red", "orange", "yellow", "green", "blue", "purple", "none: memo words only"}
-		initial := len(colors) - 1
-		for i, c := range colors {
-			if c == cfg.Estimates.Flag {
-				initial = i
-			}
-		}
-		s.hint("Example: -400.00 Groceries for December, flagged or with \"Schätzung\" in its memo:")
-		s.hint("each Groceries booking in December lowers it, and the booking takes its place.")
-		i, err := s.q.Choose("Which flag marks an estimate?", colors, initial)
-		if err != nil {
+	return nil
+}
+
+// askShops asks for the payment services, and when a booking takes the
+// category its shop had last.
+func (s *setup) askShops(cfg *syncSettings) error {
+	if err := s.askPayPal(cfg); err != nil {
+		return err
+	}
+	if s.finer {
+		if err := s.askServices(cfg); err != nil {
 			return err
 		}
-		cfg.Estimates.Flag = colors[i]
-		if i == len(colors)-1 {
-			cfg.Estimates.Flag = ""
+	}
+	offer := s.suggest(suggestFactor(s.histories()), cfg.Categories.MaxFactor)
+	s.hint("Sync gives a new booking the category its shop had last, unless the amount is unusually high. 0 is no limit.")
+	s.hint("Example: with 3, a shop you paid at most 10.00 keeps its category up to 30.00; 100.00 waits for you.")
+	var err error
+	if cfg.Categories.MaxFactor, err = s.askInt("Up to how many times the highest amount so far may a booking take that category?",
+		offer, 0); err != nil {
+		return err
+	}
+	if s.finer {
+		s.hint("Example: 1 gives a refund of up to 10.00 the category of a purchase of 10.00; 20.00 waits for you. 0 is no limit.")
+		if cfg.Categories.RefundFactor, err = s.askInt("Up to how many times the highest purchase may a refund take its category?", cfg.Categories.RefundFactor, 0); err != nil {
+			return err
 		}
-		words, err := s.q.Ask(`Memo words that mark an estimate, comma-separated ("-" for none)`, orDash(strings.Join(cfg.Estimates.MemoWords, ", ")))
+	}
+	return nil
+}
+
+// askEstimates asks whether bookings use up estimates, and what marks one.
+func (s *setup) askEstimates(cfg *syncSettings) error {
+	s.hint("Example: you plan -400.00 Groceries for December; each Groceries booking in December lowers it.")
+	var err error
+	if cfg.Estimates.Enabled, err = s.q.Confirm("Lower such rough amounts as you spend?", cfg.Estimates.Enabled); err != nil || !cfg.Estimates.Enabled {
+		return err
+	}
+	colors := []string{"red", "orange", "yellow", "green", "blue", "purple", "none: only words in the memo"}
+	initial := len(colors) - 1
+	for i, c := range colors {
+		if c == cfg.Estimates.Flag {
+			initial = i
+		}
+	}
+	if len(cfg.Estimates.MemoWords) > 0 {
+		s.hint("A memo with one of these words marks one as well: %s.", strings.Join(cfg.Estimates.MemoWords, ", "))
+	}
+	i, err := s.q.Choose("Which flag do you give such an amount in YNAB?", colors, initial)
+	if err != nil {
+		return err
+	}
+	cfg.Estimates.Flag = colors[i]
+	if i == len(colors)-1 {
+		cfg.Estimates.Flag = ""
+	}
+	// without a flag, only the words are left
+	if s.finer || cfg.Estimates.Flag == "" && len(cfg.Estimates.MemoWords) == 0 {
+		text, err := s.q.Ask(`Which words in a memo mark one, comma-separated ("-" for none)?`, orDash(strings.Join(cfg.Estimates.MemoWords, ", ")))
 		if err != nil {
 			return err
 		}
 		cfg.Estimates.MemoWords = nil
-		for _, w := range strings.Split(words, ",") {
+		for _, w := range strings.Split(text, ",") {
 			if w = strings.TrimSpace(w); w != "" && w != "-" {
 				cfg.Estimates.MemoWords = append(cfg.Estimates.MemoWords, w)
 			}
 		}
-		if cfg.Estimates.Flag == "" && len(cfg.Estimates.MemoWords) == 0 {
-			s.say("Neither a flag nor memo words mark an estimate: estimates are off.")
-			cfg.Estimates.Enabled = false
-		}
+	}
+	if cfg.Estimates.Flag == "" && len(cfg.Estimates.MemoWords) == 0 {
+		s.say("Neither a flag nor memo words mark an estimate: estimates are off.")
+		cfg.Estimates.Enabled = false
+	}
+	return nil
+}
+
+// askCards asks for reservations, and for the statements of each card.
+func (s *setup) askCards(cfg *syncSettings) error {
+	var err error
+	if cfg.Reservations.Enabled, err = s.q.Confirm("Enter card purchases the bank has only reserved so far?", cfg.Reservations.Enabled); err != nil {
+		return err
 	}
 	if err := cfg.check(); err != nil {
 		return err
 	}
-	// Each card has its statements.
-	for _, acc := range synced {
+	for _, acc := range s.synced {
 		if !acc.card {
 			continue
 		}
 		s.say("")
 		s.say("%s %s", badge(s.w, "card"), paint(s.w, styled("", pAccount(acc.name)), ""))
-		eff, err := cfg.forAccount(acc.name)
+		eff, err := cfg.forAccount(acc.name, acc.id)
 		if err != nil {
 			return err
 		}
 		if eff.Mode == modePlain {
 			continue
 		}
-		if err := s.cardMatching(&eff); err != nil {
+		if err := s.cardMatching(&eff, s.histories()[acc.name]); err != nil {
 			return err
 		}
 		if cfg.Accounts == nil {
@@ -736,7 +829,7 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 		}
 		key := acc.name
 		for k := range cfg.Accounts {
-			if strings.EqualFold(k, acc.name) {
+			if strings.EqualFold(k, acc.name) || acc.id != "" && strings.EqualFold(k, acc.id) {
 				key = k
 			}
 		}
@@ -756,22 +849,92 @@ func (s *setup) matching(cfg *syncSettings, synced []syncedAccount) error {
 	return nil
 }
 
-// cardMatching asks when the statements of a card close and are paid.
-func (s *setup) cardMatching(cfg *syncSettings) error {
-	var err error
-	s.hint("Example: 10 bills purchases up to 10.12. on the statement of 10.12., later ones on that of 10.01.")
-	if cfg.Cards.StatementDay, err = s.askInt("Day of the month the statements close (where the bank does not say)", cfg.Cards.StatementDay, 1); err != nil {
+// askPayPal asks whether PayPal bookings go by the shop: yes is offered,
+// until it was answered once.
+func (s *setup) askPayPal(cfg *syncSettings) error {
+	services := slices.Clone(cfg.Payees.Services)
+	at := slices.IndexFunc(services, func(sv paymentService) bool {
+		r, err := sv.rule()
+		return err == nil && r.bankName.MatchString("PayPal (Europe) S.a r.l. et Cie, S.C.A.")
+	})
+	shop := "Nintendo"
+	if n, seen := paypalHistory(s.histories()); n > 0 {
+		if seen != "" {
+			shop = seen
+		}
+		s.hint("%d of your past bookings were paid with PayPal.", n)
+	}
+	s.hint("The bank calls each of them PayPal and names the shop only in the text, as in %q.", "Ihr Einkauf bei "+shop)
+	paypal, err := s.q.Confirm("Enter purchases paid with PayPal under the name of the shop?", at >= 0 || services == nil)
+	if err != nil {
 		return err
 	}
-	s.hint("Example: 25 takes a transfer into the card up to 04.01. as the payment of the statement of 10.12.")
-	if cfg.Cards.PaymentDays, err = s.askInt("Days after a statement its payment is planned at most", cfg.Cards.PaymentDays, 1); err != nil {
+	switch {
+	case paypal && at < 0:
+		services = append(services, paypalService)
+	case !paypal && at >= 0:
+		services = slices.Delete(services, at, at+1)
+	}
+	if services == nil {
+		services = serviceList{} // a no is kept
+	}
+	cfg.Payees.Services = services
+	return nil
+}
+
+// askServices asks for more payment services whose bookings go by the shop.
+func (s *setup) askServices(cfg *syncSettings) error {
+	for _, sv := range cfg.Payees.Services {
+		s.say("Payment service: %s, shop: %s", sv.BankName, sv.Shop)
+	}
+	for {
+		s.hint(`Example: "^klarna" with the shop "Purchase at (.+)"; the brackets hold the name of the shop.`)
+		name, err := s.q.Ask(`Another service like PayPal: how does its bank name read, as a regular expression ("-" for none)?`, "-")
+		if err != nil {
+			return err
+		}
+		if name == "" || name == "-" {
+			return nil
+		}
+		shop, err := s.q.Ask("How does its text name the shop, as a regular expression?", "Ihr Einkauf bei (.+)")
+		if err != nil {
+			return err
+		}
+		sv := paymentService{BankName: name, Shop: shop}
+		if _, err := sv.rule(); err != nil {
+			s.say("%v", err)
+			continue
+		}
+		cfg.Payees.Services = append(slices.Clone(cfg.Payees.Services), sv)
+	}
+}
+
+// cardMatching asks when the statements of a card close and are paid. h is
+// what YNAB holds of the card.
+func (s *setup) cardMatching(cfg *syncSettings, h accountHistory) error {
+	var err error
+	s.hint("Example: with 10, a purchase of 11.12. is on the statement of 10.01.")
+	if cfg.Cards.StatementDay, err = s.askInt("On which day of the month does the card statement close, if the bank does not say?", cfg.Cards.StatementDay, 1); err != nil {
 		return err
+	}
+	if s.finer {
+		s.hint("Example: 25 takes a transfer into the card up to 04.01. as the payment of the statement of 10.12.")
+		if cfg.Cards.PaymentDays, err = s.askInt("How many days after a statement is it paid at the latest?", cfg.Cards.PaymentDays, 1); err != nil {
+			return err
+		}
+	}
+	dates, payer := cardPayments(h)
+	if g := suggestOffset(dates, cfg.Cards.StatementDay); g.value <= cfg.Cards.PaymentDays && cfg.Cards.PaymentDay == 0 {
+		cfg.Cards.PaymentOffsetDays = s.suggest(g, cfg.Cards.PaymentOffsetDays)
 	}
 	if err := s.askPaymentDate(cfg); err != nil {
 		return err
 	}
-	s.hint("Example: on 11.12. no payment is planned for the statement of 10.01.: sync schedules one, and makes it grow with the bookings.")
-	if cfg.Cards.CreatePayments, err = s.q.Confirm("Plan the payment of a statement where none is planned?", cfg.Cards.CreatePayments); err != nil {
+	if len(dates) > 0 {
+		s.hint("%d payments of this card are in YNAB, the last of %s.", len(dates), dates[len(dates)-1])
+	}
+	s.hint("Sync then schedules the payment of each statement, and raises it as you use the card.")
+	if cfg.Cards.CreatePayments, err = s.q.Confirm("Should sync plan the next card payments for you?", cfg.Cards.CreatePayments || s.fresh && len(dates) > 0); err != nil {
 		return err
 	}
 	if cfg.Cards.CreatePayments {
@@ -782,11 +945,11 @@ func (s *setup) cardMatching(cfg *syncSettings) error {
 		options := []string{"latest: the account that paid the card last"}
 		initial := 0
 		for _, a := range accs {
-			if a.Closed || a.Deleted {
+			if a.Closed || a.Deleted || a.ID == h.account.ID {
 				continue
 			}
 			options = append(options, a.Name)
-			if strings.EqualFold(a.Name, cfg.Cards.PaymentAccount) {
+			if strings.EqualFold(a.Name, cfg.Cards.PaymentAccount) || s.fresh && cfg.Cards.PaymentAccount == "" && a.ID == payer {
 				initial = len(options) - 1
 			}
 		}
@@ -842,7 +1005,7 @@ func (s *setup) askPaymentDate(cfg *syncSettings) error {
 		views = append(views, dayOfMonth)
 		s.hint("Tab switches between days after the statement and a day of the month; the payment moves to the next working day.")
 	}
-	v, i, err := s.q.ChooseView("When does the bank take the payment of a statement?", views, view, initial)
+	v, i, err := s.q.ChooseView("When does the bank collect the payment?", views, view, initial)
 	if err != nil {
 		return err
 	}
@@ -860,9 +1023,9 @@ func (s *setup) askPaymentDate(cfg *syncSettings) error {
 func (s *setup) askEstimateMinimum(cfg *syncSettings) error {
 	c := &cfg.Cards
 	options := []string{
-		"none: what is booked so far",
-		"average: of what the card was used for in the last statements",
-		"median: the same, but a single big month weighs less",
+		"none: only what is booked so far",
+		"average: at least the average of the last statements",
+		"median: at least a typical statement; a single big month weighs less",
 	}
 	initial := 0
 	switch c.EstimateMinimum {
@@ -873,13 +1036,13 @@ func (s *setup) askEstimateMinimum(cfg *syncSettings) error {
 	}
 	s.hint("Example: on 12.12. the card holds 130.00 for the statement of 10.01.; the last statements were 1200.00, 1400.00, 1350.00:")
 	s.hint("with average, its payment is planned at 1316.67, until the bookings make it more.")
-	i, err := s.q.Choose("Least the payment of a statement still running is planned at", options, initial)
+	i, err := s.q.Choose("How much should sync plan for a statement that is still running?", options, initial)
 	if err != nil {
 		return err
 	}
 	c.EstimateMinimum = []string{"", estimateAverage, estimateMedian}[i]
-	if c.EstimateMinimum != "" {
-		if c.EstimateMonths, err = s.askInt("How many statements to look back on", c.EstimateMonths, 1); err != nil {
+	if c.EstimateMinimum != "" && s.finer {
+		if c.EstimateMonths, err = s.askInt("How many past statements should count for that?", c.EstimateMonths, 1); err != nil {
 			return err
 		}
 	}

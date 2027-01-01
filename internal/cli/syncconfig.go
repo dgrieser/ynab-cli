@@ -41,11 +41,12 @@ type syncSettings struct {
 	// the account are read: the planned ones and the estimates.
 	LookBackDays int `yaml:"look_back_days"`
 
-	Payees    payeeSettings    `yaml:"payees"`
-	Memo      memoSettings     `yaml:"memo"`
-	Planned   plannedSettings  `yaml:"planned"`
-	Estimates estimateSettings `yaml:"estimates"`
-	Cards     cardSettings     `yaml:"cards"`
+	Payees     payeeSettings    `yaml:"payees"`
+	Categories categorySettings `yaml:"categories"`
+	Memo       memoSettings     `yaml:"memo"`
+	Planned    plannedSettings  `yaml:"planned"`
+	Estimates  estimateSettings `yaml:"estimates"`
+	Cards      cardSettings     `yaml:"cards"`
 	// Reservations tells what to do with what the bank has only reserved.
 	Reservations reservationSettings `yaml:"reservations"`
 	// LegacyExactDays is planned.exact_days by its name of earlier
@@ -68,6 +69,44 @@ type payeeSettings struct {
 	// regular expressions matched without regard to case. A booking whose
 	// bank name matches is imported to that payee.
 	Aliases map[string][]string `yaml:"aliases"`
+	// Services are the payment services whose bank name stands for any
+	// shop, such as PayPal. Null means nobody was asked yet: sync then
+	// points out PayPal bookings, and setup offers it.
+	Services serviceList `yaml:"services"`
+}
+
+// serviceList tells a list never set, null, from an empty one.
+type serviceList []paymentService
+
+// MarshalYAML keeps the two apart.
+func (l serviceList) MarshalYAML() (any, error) {
+	if l == nil {
+		return nil, nil
+	}
+	return []paymentService(l), nil
+}
+
+// paymentService tells the shop a booking of a payment service paid. Both
+// are regular expressions matched without regard to case.
+type paymentService struct {
+	// BankName matches the bank name of the service.
+	BankName string `yaml:"bank_name"`
+	// Shop finds the shop in the memo of the booking: its first group.
+	Shop string `yaml:"shop"`
+}
+
+// paypalService is PayPal as German banks book it, as in "1055314107136 .
+// Nintendo, Ihr Einkauf bei Nintendo". 'ynab setup' offers it.
+var paypalService = paymentService{BankName: `^paypal\b`, Shop: `Ihr\s+Einkauf\s+bei\s+(\S.*)`}
+
+// categorySettings tell when a new transaction takes the category of the
+// payee's latest one.
+type categorySettings struct {
+	// MaxFactor is how many times the largest amount of the payee in that
+	// category the new one may be; 0 for any amount.
+	MaxFactor int `yaml:"max_factor"`
+	// RefundFactor is the same for an amount the other way round.
+	RefundFactor int `yaml:"refund_factor"`
 }
 
 // memoSettings tell how the memo of a planned transaction picks out the
@@ -184,6 +223,7 @@ func defaultSyncSettings() syncSettings {
 		MatchDays:    5,
 		LookBackDays: 45,
 		Payees:       payeeSettings{MinWordLength: 3, LearnAliases: true},
+		Categories:   categorySettings{MaxFactor: 3, RefundFactor: 1},
 		Memo:         memoSettings{Key: "match:", References: true, ReferenceLength: 6, Tolerance: 50},
 		Planned:      plannedSettings{Adjust: true, Tolerance: 30, PaymentTolerance: 50, ExactDays: 10},
 		Estimates: estimateSettings{Enabled: true, Flag: "orange",
@@ -281,6 +321,20 @@ func (s syncSettings) forAccount(names ...string) (syncSettings, error) {
 	return out, nil
 }
 
+// anyRules tells whether an account goes by mode rules: all do, or one has
+// it in its section.
+func (s syncSettings) anyRules() bool {
+	if s.Mode == modeRules {
+		return true
+	}
+	for _, sec := range s.Accounts {
+		if m, ok := sec.(map[string]any); ok && m["mode"] == modeRules {
+			return true
+		}
+	}
+	return false
+}
+
 // migrate takes over settings by their names of earlier versions.
 func (s *syncSettings) migrate() {
 	if s.LegacyExactDays != nil {
@@ -294,7 +348,7 @@ const (
 )
 
 // rulesKeys are the settings only mode rules follows.
-var rulesKeys = []string{"match_days", "look_back_days", "payees", "memo", "planned", "estimates", "cards", "reservations", "ynab_match_days"}
+var rulesKeys = []string{"match_days", "look_back_days", "payees", "categories", "memo", "planned", "estimates", "cards", "reservations", "ynab_match_days"}
 
 // checkModeKeys refuses settings of mode rules where the file sets mode
 // plain: the two do not mix. raw is the file as read; settings of all
@@ -352,6 +406,7 @@ func (s syncSettings) check() error {
 		"planned.payment_tolerance": s.Planned.PaymentTolerance, "estimates.days": s.Estimates.Days,
 		"estimates.settle_days": s.Estimates.SettleDays, "payees.min_word_length": s.Payees.MinWordLength,
 		"memo.reference_length": s.Memo.ReferenceLength, "memo.tolerance": s.Memo.Tolerance,
+		"categories.max_factor": s.Categories.MaxFactor, "categories.refund_factor": s.Categories.RefundFactor,
 		"cards.payment_offset_days": s.Cards.PaymentOffsetDays} {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf("%s must not be negative", name))
@@ -389,6 +444,9 @@ func (s syncSettings) check() error {
 	if _, err := s.Payees.aliasRules(); err != nil {
 		errs = append(errs, err)
 	}
+	if _, err := s.Payees.serviceRules(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
@@ -414,6 +472,42 @@ func (p payeeSettings) aliasRules() ([]aliasRule, error) {
 	return out, nil
 }
 
+// serviceRule is a payment service with its expressions compiled.
+type serviceRule struct {
+	bankName, shop *regexp.Regexp
+}
+
+// serviceRules are the payment services, in their order.
+func (p payeeSettings) serviceRules() ([]serviceRule, error) {
+	var out []serviceRule
+	for i, sv := range p.Services {
+		r, err := sv.rule()
+		if err != nil {
+			return nil, fmt.Errorf("payees.services: %d: %w", i+1, err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (sv paymentService) rule() (serviceRule, error) {
+	if sv.BankName == "" || sv.Shop == "" {
+		return serviceRule{}, errors.New("bank_name and shop must not be empty")
+	}
+	name, err := regexp.Compile("(?i)" + sv.BankName)
+	if err != nil {
+		return serviceRule{}, fmt.Errorf("bank_name: %w", err)
+	}
+	shop, err := regexp.Compile("(?i)" + sv.Shop)
+	if err != nil {
+		return serviceRule{}, fmt.Errorf("shop: %w", err)
+	}
+	if shop.NumSubexp() < 1 {
+		return serviceRule{}, errors.New(`shop needs a group for the name of the shop, as in "purchase at (.+)"`)
+	}
+	return serviceRule{bankName: name, shop: shop}, nil
+}
+
 // matchRules are the settings the rules of reconcile.go follow.
 type matchRules struct {
 	Flag                string   `json:"flag"`
@@ -427,6 +521,11 @@ type matchRules struct {
 	PlannedPct          int      `json:"planned_pct"`
 	PaymentPct          int      `json:"payment_pct"`
 	ExactDays           int      `json:"exact_days"`
+	// Of use only while bookings are matched: a pending file, which
+	// keeps the rules for the estimates, leaves them out.
+	Services     []serviceRule `json:"-"`
+	MaxFactor    int           `json:"-"`
+	RefundFactor int           `json:"-"`
 	// ReservedMemo starts the memo of the reservations sync entered; ""
 	// where reservations are left out.
 	ReservedMemo   string `json:"reserved_memo"`
@@ -436,6 +535,7 @@ type matchRules struct {
 }
 
 func (s syncSettings) rules() matchRules {
+	services, _ := s.Payees.serviceRules() // checked when they were read
 	return matchRules{
 		Flag:                s.Estimates.Flag,
 		MemoWords:           s.Estimates.MemoWords,
@@ -448,6 +548,9 @@ func (s syncSettings) rules() matchRules {
 		PlannedPct:          s.Planned.Tolerance,
 		PaymentPct:          s.Planned.PaymentTolerance,
 		ExactDays:           s.Planned.ExactDays,
+		Services:            services,
+		MaxFactor:           s.Categories.MaxFactor,
+		RefundFactor:        s.Categories.RefundFactor,
 		ReservedMemo:        reservedMemoOf(s),
 		ByPayee:             s.Estimates.ByPayee,
 		ByCategory:          s.Estimates.ByCategory,

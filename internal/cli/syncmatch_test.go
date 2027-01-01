@@ -108,4 +108,16 @@ func TestLastCategory(t *testing.T) {
 			t.Errorf("%s %d: %q, %v, want %q, %v", c.payee, c.amount, cat, tooFar, c.cat, c.tooFar)
 		}
 	}
+	// 0 is no limit, for each of the two.
+	m.MaxFactor = 0
+	if cat, tooFar := m.lastCategory([]string{"PayPal"}, -900000, existing); cat != "ink" || tooFar {
+		t.Errorf("no limit: %q, %v", cat, tooFar)
+	}
+	if _, tooFar := m.lastCategory([]string{"PayPal"}, 100000, existing); !tooFar {
+		t.Error("a refund is not limited")
+	}
+	m.RefundFactor = 0
+	if cat, tooFar := m.lastCategory([]string{"PayPal"}, 100000, existing); cat != "ink" || tooFar {
+		t.Errorf("no limit of refunds: %q, %v", cat, tooFar)
+	}
 }

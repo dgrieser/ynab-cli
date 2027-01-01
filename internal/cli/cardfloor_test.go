@@ -105,7 +105,7 @@ func TestSetupCardDates(t *testing.T) {
 	cfg := defaultSyncSettings()
 	cfg.Cards.PaymentOffsetDays = 6
 	// view 2: day of the month, the 16th (11th to 31st, then 1st to 4th); median of 4 statements
-	s := &setup{q: newLineAsker(strings.NewReader("2\n6\n3\n4\n"), &out), w: &out}
+	s := &setup{q: newLineAsker(strings.NewReader("2\n6\n3\n4\n"), &out), w: &out, finer: true}
 	if err := s.askPaymentDate(&cfg); err != nil {
 		t.Fatal(err)
 	}

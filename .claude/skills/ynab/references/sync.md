@@ -77,16 +77,18 @@ Bookings go in without import id; YNAB's own matching is not used.
    of the **exact amount** (first bullet of 2).
 4. **New**: else entered with the category of the payee's latest
    transaction, cleared, unapproved unless `approved: true`. Without a
-   category where the amount is more than 3 times the largest of the payee
-   in that category in the fetched range (opposite sign, a refund: more than
-   the largest). Reservations too. Look for uncategorized ones after a run.
+   category where the amount is more than `categories.max_factor` (3) times the largest of the payee
+   in that category in the fetched range (opposite sign, a refund:
+   `categories.refund_factor`, 1; 0 = no limit). Reservations too. Look for uncategorized ones after a run.
 5. **Payee names**: same payee when the first word of ≥
    `payees.min_word_length` (3) letters of one name is a word of the other
    ("Acme" = "Acme Services GmbH"), or when earlier imports of the bank name got that YNAB payee
    (learned aliases; only the part of the imported name before the first
    " - " counts, not the purpose after it), or by `payees.aliases`.
-   A PayPal booking goes by the shop in its purpose ("Ihr Einkauf bei X");
-   PayPal's own name teaches no alias, and still matches plans to PayPal.
+   A booking of a payment service in `payees.services` (none by default;
+   PayPal is offered by `ynab setup`) goes by the shop in its purpose ("Ihr
+   Einkauf bei X"); the service's own name teaches no alias, and still
+   matches plans to it.
 6. **Memo keys**: `match: REGEX` (`memo.key`) in a planned memo (up to `;`) matches the
    bank name + memo of the booking, case ignored. A reference (≥ 6 letters
    and digits incl. a digit, e.g. contract number) in both memos matches

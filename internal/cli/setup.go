@@ -19,7 +19,7 @@ import (
 )
 
 func (a *app) setupCommand() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Set up ynab step by step: token, default plan, sync of bank accounts",
 		Long: `Set up ynab step by step. It asks for:
@@ -40,20 +40,15 @@ func (a *app) setupCommand() *cobra.Command {
 Every step shows what it is going to do first, and can be skipped. Commands
 that need root, such as installing a package, are shown for you to run.
 Answers that are already set are offered as the defaults, so running it again
-changes only what you change.`,
+changes only what you change. 'ynab setup edit' changes one group of the
+settings of the sync without the other steps.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if a.tokenFile == "-" {
-				return errors.New("setup reads its answers from stdin: give the token with --token-file FILE, or when it asks")
+			s, err := a.newSetup(cmd)
+			if err != nil {
+				return err
 			}
-			var q asker
-			if term.Interactive(os.Stdin, os.Stdout) {
-				q = termAsker{in: os.Stdin, out: os.Stdout}
-			} else {
-				q = newLineAsker(cmd.InOrStdin(), a.out)
-			}
-			s := &setup{a: a, q: q, w: a.out, hbciTool: "", systemctl: "systemctl", loginctl: "loginctl"}
-			err := s.run(a.ctx)
+			err = s.run(a.ctx)
 			if errors.Is(err, errSetupCancelled) {
 				_, _ = fmt.Fprintln(a.out, "\nSetup cancelled. What was done so far is kept; run 'ynab setup' again to go on.")
 				return nil
@@ -61,6 +56,22 @@ changes only what you change.`,
 			return err
 		},
 	}
+	cmd.AddCommand(a.setupEditCommand())
+	return cmd
+}
+
+// newSetup asks on the terminal, or reads the answers line by line.
+func (a *app) newSetup(cmd *cobra.Command) (*setup, error) {
+	if a.tokenFile == "-" {
+		return nil, errors.New("setup reads its answers from stdin: give the token with --token-file FILE, or when it asks")
+	}
+	var q asker
+	if term.Interactive(os.Stdin, os.Stdout) {
+		q = termAsker{in: os.Stdin, out: os.Stdout}
+	} else {
+		q = newLineAsker(cmd.InOrStdin(), a.out)
+	}
+	return &setup{a: a, q: q, w: a.out, hbciTool: "", systemctl: "systemctl", loginctl: "loginctl"}, nil
 }
 
 // setup is one run of 'ynab setup'.
@@ -82,6 +93,13 @@ type setup struct {
 	plan       string // id, or "last-used"
 	// login is the user of AqBanking the bank accounts were set up with.
 	login *aqUser
+	// synced are the accounts sync fills, history what YNAB holds of them
+	// once it was read; finer asks the settings few change as well. fresh
+	// tells that the sync was never set up before.
+	synced  []syncedAccount
+	history map[string]accountHistory
+	finer   bool
+	fresh   bool
 }
 
 func (s *setup) say(format string, args ...any) {

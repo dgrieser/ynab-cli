@@ -905,7 +905,7 @@ func TestSyncPayPalShop(t *testing.T) {
 		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\n"))
+		t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\npayees:\n  services:\n    - bank_name: '^paypal\\b'\n      shop: 'Ihr Einkauf bei (.+)'\n"))
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		earlier := func(id, bank string) string {
 			return `{"id":"` + id + `","date":"2026-11-25","amount":-6990,"cleared":"cleared","account_id":"` + checkingID + `",
@@ -943,7 +943,7 @@ func TestSyncPayPalShop(t *testing.T) {
 				if err := os.WriteFile(path, []byte(strings.Replace(data, `"amount":-7190,`, `"amount":-7190,"reserved":`+strconv.FormatBool(reserved)+`,`, 1)), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\npayees:\n  aliases:\n"+a.aliases))
+				t.Setenv("YNAB_SYNC_CONFIG", writeConfig(t, "mode: rules\npayees:\n  services:\n    - bank_name: '^paypal\\b'\n      shop: 'Ihr Einkauf bei (.+)'\n  aliases:\n"+a.aliases))
 				out, err := run(t, api, "--dry-run", "tx", "sync", "--input", path)
 				if !errors.Is(err, ynab.ErrDryRun) {
 					t.Fatalf("err = %v\n%s", err, out)

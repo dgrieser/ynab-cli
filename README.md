@@ -28,8 +28,13 @@ It needs Go 1.27 or newer.
 
 `ynab setup` walks through all of it: it asks for the access token, checks it
 and stores it, asks for the plan to use by default, and sets up the sync of
-bank accounts (below) if you want it. Run it again to change an answer; it
-offers the current ones.
+bank accounts (below) if you want it. It suggests settings from your
+transactions of the last 180 days, such as how late bills are booked and when
+the card is paid. Run it again to change an answer; it offers the current ones.
+
+`ynab setup edit` changes one group of the settings of the sync without the
+rest: `matching`, `bills`, `shops`, `estimates` or `cards`. It asks which, or
+takes the name: `ynab setup edit cards`.
 
 By hand: create a personal access token at
 <https://app.ynab.com/settings/developer>. Then either store it in the keyring
@@ -190,12 +195,23 @@ settings of mode rules are an error.
   the card (within `planned.payment_tolerance`), as the other side of that
   transfer: the bank of the card often books the payment first. The rest is
   entered in the category of the payee's latest transaction, or without a
-  category where the amount is more than 3 times the largest of the payee in
-  that category (a refund: more than the largest).
+  category where the amount is more than `categories.max_factor` (3) times the
+  largest of the payee in that category (a refund: `categories.refund_factor`,
+  1).
 
-A purchase paid with PayPal goes by the shop its purpose names ("Ihr Einkauf
-bei Nintendo"), not by PayPal, whose name teaches no aliases. A payment planned
-as one to PayPal is still found.
+The bank gives every purchase paid by a payment service such as PayPal the same
+name. For the services in `payees.services`, a booking goes by the shop its
+purpose names ("Ihr Einkauf bei Nintendo"), and the name of the service teaches
+no aliases. A payment planned as one to the service is still found. None is set
+by default: `ynab setup` and `ynab setup edit shops` offer PayPal, and sync
+points out PayPal bookings until that was answered. An empty list is a no.
+
+```yaml
+payees:
+  services:
+    - bank_name: '^paypal\b'                       # regular expressions, case ignored
+      shop: 'Ihr\s+Einkauf\s+bei\s+(\S.*)'         # the first group is the shop
+```
 
 An occurrence entered from a booking on its day or later may be entered by
 YNAB, or one of its apps, as well. For `7` days sync looks for such a copy
@@ -298,6 +314,10 @@ payees:
   min_word_length: 3    # the first word this long of a name must be in the other name
   learn_aliases: true   # a bank name stands for the YNAB payees earlier imports of it got
   aliases: {}           # YNAB payee: [regular expressions of bank names], case ignored
+  services: null        # payment services: bank_name and shop, see above; []: none
+categories:
+  max_factor: 3         # times the payee's largest amount a booking may be to take its last category; 0: any
+  refund_factor: 1      # the same for an amount the other way round
 memo:
   key: "match:"         # "match: REGEX" in a memo picks out bookings; "" for none
   references: true      # a reference in the memo picks out bookings that hold it
@@ -372,6 +392,7 @@ accounts:
 | `payees list \| get \| create \| update \| delete` | payees |
 | `payee-locations list \| get` | payee locations, of all payees or one |
 | `setup` | token, default plan and sync, step by step |
+| `setup edit` | one group of the settings of the sync |
 | `auth login \| status \| logout` | the access token |
 
 `transactions import` calls the import endpoint, which YNAB deprecated: it

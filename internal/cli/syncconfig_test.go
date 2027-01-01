@@ -150,3 +150,77 @@ func TestAccountSection(t *testing.T) {
 		t.Errorf("section of no changes = %v", sec)
 	}
 }
+
+// TestSyncServices: payment services and the limits of categories are
+// settings of all accounts or of one, and checked.
+func TestSyncServices(t *testing.T) {
+	path := writeConfig(t, `payees:
+  services:
+    - bank_name: '^paypal'
+      shop: 'bei (.+)'
+accounts:
+  Card:
+    categories:
+      max_factor: 0
+    payees:
+      services:
+        - bank_name: '^klarna'
+          shop: 'at (.+)'
+  Cash:
+    payees:
+      services: []
+`)
+	s, err := loadSyncSettings(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]struct{ paypal, klarna string }{"Giro": {"Nintendo", ""}, "Card": {"", "Lidl"}, "Cash": {"", ""}} {
+		eff, err := s.forAccount(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := eff.rules()
+		if p, k := m.shopOf("PayPal (Europe)", "bei Nintendo"), m.shopOf("Klarna Bank", "Purchase at Lidl"); p != want.paypal || k != want.klarna {
+			t.Errorf("%s: shops %q, %q, want %+v", name, p, k, want)
+		}
+		if max := map[bool]int{true: 0, false: 3}[name == "Card"]; m.MaxFactor != max || m.RefundFactor != 1 {
+			t.Errorf("%s: factors %d, %d", name, m.MaxFactor, m.RefundFactor)
+		}
+	}
+	if len(defaultSyncSettings().Payees.Services) != 0 {
+		t.Error("services by default")
+	}
+	for _, bad := range []string{
+		"payees:\n  services:\n    - bank_name: '^paypal'\n      shop: 'bei .+'\n",
+		"payees:\n  services:\n    - bank_name: '('\n      shop: '(.+)'\n",
+		"payees:\n  services:\n    - shop: '(.+)'\n",
+		"categories:\n  max_factor: -1\n",
+	} {
+		if _, err := loadSyncSettings(writeConfig(t, bad), true); err == nil {
+			t.Errorf("accepted:\n%s", bad)
+		}
+	}
+}
+
+// TestServicesNull: never set and none are told apart, through a file and
+// through the settings of an account.
+func TestServicesNull(t *testing.T) {
+	for config, unset := range map[string]bool{
+		"accounts:\n  Card:\n    match_days: 3\n":                            true,
+		"payees:\n  services: []\naccounts:\n  Card:\n    match_days: 3\n":   false,
+		"accounts:\n  Card:\n    payees:\n      services: []\n":              false,
+		"payees:\n  services: null\naccounts:\n  Card:\n    match_days: 3\n": true,
+	} {
+		s, err := loadSyncSettings(writeConfig(t, config), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eff, err := s.forAccount("Card")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (eff.Payees.Services == nil) != unset {
+			t.Errorf("%s: %#v", config, eff.Payees.Services)
+		}
+	}
+}
