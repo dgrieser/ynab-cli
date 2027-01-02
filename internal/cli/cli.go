@@ -134,6 +134,7 @@ func Root() *cobra.Command {
 		{"tx", a.scheduledCommand()},
 		{"tx", a.payeesCommand()},
 		{"tx", a.payeeLocationsCommand()},
+		{"plan", a.serveCommand()},
 		{"setup", a.setupCommand()},
 		{"setup", a.authCommand()},
 		{"setup", cobrax.NewVersionCommand(buildinfo.Get())},

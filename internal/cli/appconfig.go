@@ -23,6 +23,9 @@ type appConfig struct {
 	// and the limits of credit cards. Optional; YNAB does not know them.
 	Limits map[string]string `yaml:"limits,omitempty"`
 
+	// Web is what 'ynab serve' shows; nil for nothing.
+	Web *webSettings `yaml:"web,omitempty"`
+
 	// comments are those of the file, which saving it keeps.
 	comments yaml.CommentMap
 }
@@ -36,6 +39,19 @@ func configDir() (string, error) {
 			return "", err
 		}
 		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, appName), nil
+}
+
+// stateDir is where ynab-cli keeps what it has to remember.
+func stateDir() (string, error) {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".local", "state")
 	}
 	return filepath.Join(dir, appName), nil
 }

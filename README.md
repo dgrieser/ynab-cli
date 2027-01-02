@@ -389,6 +389,56 @@ accounts:
       days: 10
 ```
 
+## Web pages
+
+`ynab serve` shows all money in and out of a current account and a credit
+card, month by month: what was entered, what is scheduled and the daily
+spending still to come, each with the balances after it. The pages can be
+searched, filtered and printed. They are in German or English and in light or
+dark colors, as the browser asks for; both can be switched on the page.
+
+What they show is set in `~/.config/ynab-cli/config.yaml`:
+
+```yaml
+web:
+  account: Checking
+  card: Visa
+  spending: [Groceries, Fuel]   # categories of the daily spending, by the start of their names
+  statement_day: 10             # optional: the day the card's statement closes on
+  until_statement:              # optional: the most to spend by card up to it, by month
+    2027-01: "230.00"
+  first_month: 2027-01          # default: the current month; at most the last 12 are shown
+```
+
+The pages never ask YNAB: they show a snapshot
+(`~/.local/state/ynab-cli/web.json`) that `ynab transactions sync` renews after
+each run that succeeded, so changes to these settings show after the next one.
+
+**There is no login.** The server listens on `127.0.0.1:8347` only, and answers
+only to `localhost`, IP addresses and the names given with `--host`. To run it
+on its own and show it below a path of a web server:
+
+```ini
+# ~/.config/systemd/user/ynab-serve.service
+[Unit]
+Description=Web pages of the YNAB plan
+
+[Service]
+ExecStart=/usr/local/bin/ynab serve --base-path /ynab --host home.example.com
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```lighttpd
+# the path and the host are passed on as they are, and only the home network gets in
+$HTTP["url"] =~ "^/ynab(/|$)" {
+    $HTTP["remoteip"] != "192.168.178.0/24" { url.access-deny = ( "" ) }
+    proxy.server = ( "" => ( ( "host" => "127.0.0.1", "port" => 8347 ) ) )
+}
+```
+
 ## Commands
 
 | Command | Operations |
@@ -406,6 +456,7 @@ accounts:
 | `scheduled list \| get \| create \| update \| delete` | scheduled transactions |
 | `payees list \| get \| create \| update \| delete` | payees |
 | `payee-locations list \| get` | payee locations, of all payees or one |
+| `serve` | web pages with the money in and out of each month |
 | `setup` | token, default plan and sync, step by step |
 | `setup edit` | one group of the settings of the sync, or the limits of accounts |
 | `auth login \| status \| logout` | the access token |
@@ -429,5 +480,5 @@ make spec   # fetches the current OpenAPI spec into internal/ynab/testdata
 ```
 
 `internal/ynab` is the API client, one method per operation;
-`internal/cli` holds the commands. `YNAB_BASE_URL` points the client at
+`internal/cli` holds the commands, `internal/web` the pages of `ynab serve`. `YNAB_BASE_URL` points the client at
 another server, such as a test double.

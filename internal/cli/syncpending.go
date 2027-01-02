@@ -57,17 +57,13 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // pendingPath is the file of the pending changes of an account.
 func (r *syncRun) pendingPath(acc ynab.Account) (string, error) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(home, ".local", "state")
+	dir, err := stateDir()
+	if err != nil {
+		return "", err
 	}
 	// The id of an account is unique in all plans, however the plan is named.
 	name := "sync-pending-" + unsafeName.ReplaceAllString(acc.ID, "_") + ".json"
-	return filepath.Join(dir, appName, name), nil
+	return filepath.Join(dir, name), nil
 }
 
 // savePending keeps what it takes to finish the changes to the estimates of

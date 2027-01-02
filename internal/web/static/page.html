@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="{{.Lang}}"{{if ne .Theme "system"}} data-theme="{{.Theme}}"{{end}}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><title>{{.Title}}{{if .Month}} – {{.T "title"}}{{end}}</title>
+<link rel="icon" href="data:,"><link rel="stylesheet" href="{{.Base}}/style.css">{{if .Month}}<script src="{{.Base}}/app.js" defer></script>{{end}}</head><body><main>
+<nav>{{if or .Month .Message}}<a class="back" href="{{.Base}}/">‹ {{.T "all"}}</a>{{end}}
+{{- if not .Message}}<span class="set" role="group" aria-label="{{.T "language"}}">{{range .Languages}}<a href="?lang={{.Value}}" rel="nofollow"{{if .On}} aria-current="true"{{end}}>{{.Label}}</a>{{end}}</span>
+<span class="set" role="group" aria-label="{{.T "theme"}}">{{range .Themes}}<a href="?theme={{.Value}}" rel="nofollow"{{if .On}} aria-current="true"{{end}}>{{.Label}}</a>{{end}}</span>{{end}}</nav>
+<h1>{{.Title}}</h1>
+{{if .Message}}<p>{{.Message}}</p>
+{{else if .Month}}{{template "month" .}}
+{{else}}<ul class="months">
+{{range .Months}}<li><a href="{{$.Base}}/{{.Name}}/"><b>{{.Title}}</b><span>{{$.T "income"}} <strong class="in">{{.In}}</strong></span><span>{{$.T "expenses"}} <strong class="out">{{.Out}}</strong></span><span>{{$.T "lowest"}} <strong>{{.Lowest}}</strong></span></a></li>
+{{end}}</ul>
+{{end}}</main></body></html>
+{{define "month"}}{{$p := .}}{{with .Month}}<section class="box"><dl>{{range .Facts}}<div><dt>{{.Name}}</dt><dd class="{{.Class}}">{{.Value}}</dd>{{with .Note}}<p>{{.}}</p>{{end}}</div>{{end}}</dl>
+{{- if .Budget}}<div class="budget">{{$p.T "budget"}}: <b>{{.Left}}</b><ul>{{range .Budget}}<li>{{.Name}} <b>{{.Value}}</b></li>{{end}}</ul></div>{{end}}</section>
+<form id="f" hidden data-text="{{.Script}}" data-currency="{{.Currency}}"><input type="search" id="q" placeholder="{{$p.T "search"}}" aria-label="{{$p.T "searchLabel"}}">
+<select id="a" aria-label="{{$p.T "kind"}}"><option value="">{{$p.T "kinds"}}</option><option value="in">{{$p.T "income"}}</option><option value="bill">{{$p.T "bills"}}</option><option value="loan">{{$p.T "loans"}}</option><option value="daily">{{$p.T "daily"}}</option><option value="card">{{$p.T "statement" .Card}}</option><option value="-daily">{{$p.T "notDaily"}}</option></select>
+<select id="k" aria-label="{{$p.T "account"}}"><option value="">{{$p.T "both" .Bank .Card}}</option><option value="b">{{$p.T "only" .Bank}}</option><option value="c">{{$p.T "only" .Card}}</option></select>
+<label class="check"><input type="checkbox" id="h"> {{$p.T "fromToday"}}</label> <button type="reset">{{$p.T "reset"}}</button> <button type="button" id="print">{{$p.T "print"}}</button></form>
+<p id="by"></p>
+<p id="sum" aria-live="polite"></p>
+<table><thead><tr><th>{{$p.T "date"}}</th><th>{{$p.T "what"}}</th><th class="num">{{$p.T "amount"}}</th><th class="num">{{.Bank}}</th><th class="num">{{.Card}}</th></tr></thead>
+<tbody><tr class="newday" id="start"><td class="date">{{$p.T "start"}}</td><td class="what"><b>{{.Before}}</b></td><td></td><td class="num">{{.BankStart}}</td><td class="num">{{.CardStart}}</td></tr>
+{{range .Rows}}<tr class="{{.Class}}" data-d="{{.Date}}" data-find="{{.Find}}" data-a="{{.Kind}}" data-k="{{.Accounts}}" data-b="{{.BankRaw}}" data-c="{{.CardRaw}}"><td class="date"><time datetime="{{.Date}}"><span class="wd">{{.Weekday}} </span>{{.Day}}</time></td><td class="what"><b>{{.Title}}</b><span class="tag">{{.Via}}</span>{{if .Estimate}}<span class="tag">{{$p.T "estimated"}}</span>{{end}}<small>{{.Detail}}{{if .Left}}{{if .Detail}} · {{end}}{{$p.T "left"}}: {{range $i, $l := .Left}}{{if $i}}, {{end}}{{$l.Name}} {{$l.Value}}{{end}}{{with .LeftAll}}, {{$p.T "together"}} {{.}}{{end}}{{end}}</small></td><td class="num {{.AmountClass}}">{{.Amount}}</td><td class="num">{{.Bank}}</td><td class="num">{{.Card}}</td></tr>
+{{end}}</tbody></table>{{end}}{{end}}

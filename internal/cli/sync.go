@@ -265,7 +265,18 @@ bookings.`,
 				}
 				rv = &reviewer{q: q}
 			}
-			return a.syncAccounts(f, prefix, from, cfg, override, rv)
+			if err := a.syncAccounts(f, prefix, from, cfg, override, rv); err != nil {
+				return err
+			}
+			// The bookings are in YNAB: what is wrong with the pages must not
+			// make the run a failed one.
+			if a.dryRun {
+				return nil
+			}
+			if err := a.renewWeb(time.Now()); err != nil {
+				notice.Warnf("the pages of 'ynab serve' keep their old data: %v", err)
+			}
+			return nil
 		},
 	}
 	flags := cmd.Flags()
